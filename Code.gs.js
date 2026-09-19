@@ -1,0 +1,3171 @@
+/*******************************************************************************
+ * QP TRUCKING SOLUTIONS — AGENT TRAINING MEETING AUTOMATION — ALL-IN-ONE CODE
+ * Paste this ENTIRE file into the Apps Script editor as "Code.gs".
+ * (It contains the meeting-doc engine AND the dashboard server. The only other
+ * file to add is the HTML file "Dashboard" — see SETUP-GUIDE.md, Part A.)
+ *
+ * Runs Mon / Wed / Fri before 7:00 AM Eastern and:
+ *   1. Creates today's dated folder, e.g. "091626 Agent Training Meeting",
+ *      inside your meetings folder (reuses it if it already exists).
+ *   2. Copies the previous meeting doc into it, renamed to today's date.
+ *   3. Updates the header: "Updated on ..." date + "Production Month (...)".
+ *   4. Fills the agent table:
+ *        - Calls (Outbound + Inbound) and Total Handle Time  -> RingCentral API
+ *        - Points Earned = 1 x outbound + 4 x talk-minutes   -> calculated
+ *        - Points Possible = 700 x working days (no weekends/US federal
+ *          holidays)                                          -> calculated
+ *        - First Load Factored                               -> a Google Sheet
+ *        - Term Sheets / Quotes / Policies / Premium         -> Momentum CRM
+ *        - % Achieved                                        -> calculated
+ *   5. Emails a summary of what was filled and what needs a manual check.
+ *
+ * v2.13.0: BONUS CONTEST (doc page 2) goes live. Settings (Dashboard ->
+ *   Bonus contest) holds the window dates + an editable program list; every
+ *   run re-collects RingCentral / First Load / Momentum over the contest
+ *   window and fills the page-2 table (Amount + Current Leaders). Reviews
+ *   are typed per agent in Settings (optional Google/Trustpilot API keys add
+ *   whole-business totals to the morning email as a cross-check). Double
+ *   Incentive counts insurance bound in KY/TN/TX — state read from the
+ *   deal's contact address. The bonus fill can never break the main doc.
+ *
+ * v2.12.6: user's full Queue Reporting screenshot settles the rule — each
+ *   queue call has exactly ONE owner: Mark 1 (answered 8:27), Daisy 1
+ *   (answered 27s), Carol Fields 1 (the MISSED Sep 14 call — Carol is not
+ *   even a doc agent, and not the last member rung, so "last leg" was
+ *   wrong). Production now counts only calls the agent ANSWERED; missed
+ *   calls stay unattributed until testSocialQueue's full leg dump shows how
+ *   RingCentral picks their owner.
+ *
+ * v2.12.5: SOCIAL SOURCE CONFIRMED (test E + user's Queue Reporting
+ *   screenshot): the queue's OWN call log, with each call attributed to ONE
+ *   agent exactly like Queue Reporting's "Total Calls" column — the member
+ *   who answered (Accepted leg), or the last member rung when the call was
+ *   missed. Verified Sep 16: 3 calls MTD -> Carol Fields 1 (missed),
+ *   Daisy May 1 (answered 27s, transferred), 1 more below the screenshot
+ *   fold (8:27 handle). The doc's Social column now fills from this rule.
+ *
+ * v2.12.4: the queue aggregation CONNECTS but returns each member's TOTAL
+ *   call stats (not queue-only), so production Social is PARKED — cells
+ *   untouched, note in the morning email — until the queue-filtered source
+ *   is confirmed. testSocialQueue now probes 5 candidates (A-E), including
+ *   the queue's own call log.
+ *
+ * v2.12.3: RC rejects future timeTo (ANL-302 "cannot be after the current
+ *   moment") — the range is now clamped to "now" everywhere (main fetch AND
+ *   the queue test). Grouping format is confirmed working.
+ *
+ * v2.12.2: RC revealed the exact queue format — grouping accepts ONLY
+ *   { groupByMembers: 'Queue', keys: [...] } and the queue id must be a
+ *   STRING ("String expected, but got 62856839012"). Queue confirmed:
+ *   "Social Media Lead", ext 78, id 62856839012.
+ *
+ * v2.12 CHANGES:
+ *   - Social queue analytics: RC expects "groupByMembers" (plural); the queue
+ *     id is sent under "keys" first, then "ids" — whichever RC accepts.
+ *   - Momentum /users/ requires locationId — now always sent.
+ *   - "Won this month" (Policies/Premium/cross-check) now uses the date the
+ *     deal actually became Won (lastStatusChangeAt), not stage-move dates.
+ *
+ * v2.11.1: the header's "Updated on" date is ALWAYS the real date of the
+ *   update (Eastern Time) — even when refreshing an older doc from the
+ *   dashboard. "Production Month" follows the doc's own month.
+ *
+ * v2.11 CHANGES (points + totals row):
+ *   - Points Possible (MTD) = 700 x EVERY working day so far this month
+ *     (Mon-Fri, US federal holidays excluded, TODAY included).
+ *   - % Achieved = Points Earned / Points Possible (Earned = 1 x outbound
+ *     call + 4 x talk minute) — recomputed everywhere.
+ *   - Total row now totals every stat column from the doc cells themselves:
+ *     Lead/Ins Quotes totals as "leads/quotes" (e.g. 5/12), Premium Finance
+ *     Quotes totals (0 when all zero), comma numbers ("21,897") sum, and
+ *     "Pending" cells are skipped.
+ *
+ * v2.10 CHANGES (Social via queue + premium polish):
+ *   - Social Media Line Answered now comes from the SOCIAL MEDIA QUEUE —
+ *     per-user calls answered from the queue, the same numbers RingCentral's
+ *     own Queue Reporting shows. The queue is found automatically by name.
+ *   - Premium Written shows "Pending" when a policy is Won but the CRM has
+ *     no premium amount on it (instead of 0).
+ *   - Total row now also sums Premium Written (comma-formatted numbers work;
+ *     "Pending" cells are skipped) and totals Lead/Ins Quotes as "L/Q".
+ *
+ * v2.9 CHANGES (Momentum CRM — pipeline + stage mapping):
+ *   - The Momentum mapping now has PIPELINE and STAGE separately (as in the
+ *     CRM), plus an optional STATUS filter and count window:
+ *       Term Sheets     <- pipeline "Factoring", stage "Follow Up"
+ *       Lead/Ins Quotes <- pipeline "Insurance Quote Needed", stage
+ *                          "Follow Up" — counts leads and scans for carrier
+ *                          quotes (Progressive, Geico, Canal, Cover Badger,
+ *                          Cover Whale, Dynamic... each counts separately);
+ *                          ONLY leads that have a quote on them count
+ *                          (confirmed rule — no quote, no count)
+ *       Policies Bound  <- pipeline "Insurance Quote Needed", stage "Closed",
+ *                          status Won (this month)
+ *       Premium Written <- same as Policies Bound, but sums the opportunity
+ *                          value (premium)
+ *   - Location ID: auto-detected from the CRM when left empty in Settings
+ *     (v2.9.2: also scans /users/ for it, logs every detection attempt, and
+ *     accepts a full pasted .../location/<id>/... web address in Settings).
+ *   - v2.9.3: real CRM names locked in — pipeline "Factoring Prospect",
+ *     stage "Closed sale" (old defaults auto-corrected on load, user edits
+ *     untouched); team list read with retry + per-user fallback; deals that
+ *     can't be attributed list their owner IDs so they can be pasted into
+ *     Settings -> Agents; diagnostics dump deals from the mapped stages +
+ *     one full contact.
+ *   - listMomentumStages now dumps raw opportunities (shows where the
+ *     carrier/quote data lives) and auto-detects the Location ID.
+ *
+ * v2.8 CHANGES (correction — agent rows STAY in the doc):
+ *   - Undid the "exclude agents" feature. Every agent name stays in the
+ *     meeting doc table: when RingCentral returns data for an agent it is
+ *     filled in; when RingCentral has none, the cells show 0.
+ *
+ * v2.7 CHANGES:
+ *   - EXCLUDE_AGENTS setting: agents who haven't started calling (trainees)
+ *     can be left out of the meeting doc — their rows are REMOVED from the
+ *     table and they're excluded from the Total row and the dashboard.
+ *     Editable in the dashboard ("Exclude from the doc"), pre-set to
+ *     Macy Norman, Mason Morris, Mitch Kean. When someone starts calling,
+ *     remove their name there and Save.
+ *   - Social line diagnostics upgraded: the request now also asks for
+ *     call-type counters (queue/pickup/transferred), and the email's
+ *     DIAGNOSTIC section lists per-user social-line totals.
+ *
+ * v2.6 CHANGES:
+ *   - First Load Factored: fully automatic. Your CLIENTS sheet is a client
+ *     list (not an agent list), so the script now finds the agent column and
+ *     the "FIRST LOAD FACTORED" date column by itself and counts each
+ *     agent's first loads factored in the current month. No column letters
+ *     needed in Settings anymore.
+ *   - The Total row at the bottom of the agent table is now auto-summed.
+ *
+ * v2.5 CHANGES (talk-time FIX — found via your diagnostic email):
+ *   - ROOT CAUSE FIXED: RingCentral's API returns talk time under SHORT
+ *     field names (allCalls, callsByDirection, callsSegments...) even though
+ *     the request uses the documented long names (allCallsDuration...).
+ *     The script now reads BOTH — Handle Time fills in.
+ *   - Handle Time = total call duration (allCalls timer); the email now has
+ *     a "verify vs Analytics report" line showing handle / outbound handle /
+ *     liveTalk / internal-vs-external inbound for the first agent, so the
+ *     definition can be confirmed against your report in one glance.
+ *   - Social line: when it comes back 0, the email now also lists call
+ *     volumes for EVERY company number (shows whether that line receives
+ *     calls at all).
+ *
+ * v2.4 CHANGES:
+ *   - Talk time: the request now asks RingCentral for ALL 8 documented
+ *     talk-time fields, and the script accepts whichever one comes back
+ *     (including "live talk" seconds). One of them is what your report uses.
+ *   - Never-zero protection: if RingCentral's answer is empty, unmatched, or
+ *     all zeros, the script REFUSES to wipe the table and uses the older
+ *     call-log method instead (so Total/Handle never turn to 0 again).
+ *   - Self-diagnosing email: whenever Handle Time or Social is broken, the
+ *     morning email now includes the RAW data RingCentral sent (section
+ *     "RingCentral DIAGNOSTIC"). Forward that email to your assistant and
+ *     the columns can be wired in permanently — no other step needed.
+ *
+ * v2.3 CHANGES (fixes the 0s in Handle Time / Social):
+ *   - Talk time: if the Analytics API returns counts but NO handle time,
+ *     the script automatically retries through RingCentral's LEGACY
+ *     analytics endpoint before giving up (and says so in the email).
+ *   - Safety: an empty or unmatched Analytics response can no longer wipe
+ *     the table to 0s — the script falls back to the call-log instead.
+ *   - New counters requested (internal/external split, missed/voicemail)
+ *     so inbound counts can be aligned exactly with the Analytics report.
+ *   - dumpAnalyticsResponse now prints month-to-date raw records from BOTH
+ *     endpoints plus the Social line records — one paste fixes everything.
+ *
+ * v2.2 CHANGES (the big one — numbers now MATCH your Analytics report):
+ *   - RingCentral data now comes from the Business Analytics API — the SAME
+ *     data source as the Analytics > Performance Report you check manually.
+ *     Total Calls / Inbound / Outbound / Answered / Handle Time now match
+ *     the report exactly (handle time was ~7x too low with the call log).
+ *   - ONE API request now fetches ALL agents at once — no more 429
+ *     rate-limit failures (the Mitch / Todd problem is gone).
+ *   - Social Media Line Answered is counted through the Analytics API too.
+ *   - ONE-TIME STEP REQUIRED: add the "Analytics" scope to your RingCentral
+ *     app in the Developer Console (same place you added Read Accounts).
+ *     Until then the script automatically falls back to the old call-log
+ *     method and says so in the email.
+ *   - New toolbox helpers: dumpAnalyticsResponse, dumpFirstLoadSheet.
+ *   - First Load sheet: when 0 agents match, the email now includes a
+ *     preview of the sheet rows so the layout can be identified.
+ *
+ * v2.1 CHANGES:
+ *   - Handle Time fix: call log uses the full "Detailed" view (the simple
+ *     view does not always include call duration)
+ *   - Social Media Line: phone numbers normalized - "(833) 762-3464" works
+ *   - New toolbox helper: dumpSampleCalls
+ *
+ * v2 CHANGES:
+ *   - RingCentral: automatic retry + slower pacing (fixes 429 rate limits)
+ *   - Points: automatic Points Earned / Points Possible / % Achieved
+ *   - Spreadsheet & folder IDs are auto-cleaned (paste a full URL, it works)
+ *   - Handle-time column matching made more tolerant
+ *   - Toolbox helpers at the bottom (extensions, phone numbers, Momentum stages)
+ *
+ * SETTINGS: the defaults below are only a SEED. After the Dashboard is
+ * deployed, settings live in the script's property store and are edited from
+ * the dashboard — those values win over the defaults below.
+ *
+ * It is always safe to run this twice: it never deletes anything.
+ ******************************************************************************/
+
+/*===============================================================================
+  1) DEFAULT CONFIG — seed values (editable later from the Dashboard)
+===============================================================================*/
+
+const DEFAULT_CONFIG = {
+
+  // The Drive folder that holds all the dated meeting folders.
+  // Paste the folder ID — or the whole folder URL, it gets cleaned automatically.
+  PARENT_FOLDER_ID: 'PASTE_FOLDER_ID_HERE',
+
+  // Where the morning summary email goes.
+  NOTIFY_EMAIL: 'you@qptruckingsolutions.com',
+
+  // ---- Bonus contest (doc page 2) — Dashboard -> Settings -> Bonus contest ----
+  // The window is the contest period; PROGRAMS drive the page-2 table.
+  // metric types: outbound | handleTime | termSheets | firstLoad | leadIns |
+  //   policies | premium | doubleIncentive | factoringWon |
+  //   reviewsGoogle | reviewsTrustpilot | reviewsBbbFb
+  BONUS: {
+    START: '2026-08-25',                       // contest window start (yyyy-MM-dd)
+    END: '2026-09-30',                         // contest window end
+    BUSINESS_NAME: 'QP Trucking Solutions',    // for the review-total lookups
+    GOOGLE_API_KEY: '',                        // optional (Google Places API)
+    TRUSTPILOT_API_KEY: '',                    // optional (Trustpilot API)
+    PROGRAMS: [
+      { name: 'Double Incentive on Direct Deals (KY, TN, TX)', amount: '',     type: 'doubleIncentive' },
+      { name: 'Google / Video Client Reviews',  amount: '$50',  type: 'reviewsGoogle' },
+      { name: 'Trustpilot Client Reviews',      amount: '$25',  type: 'reviewsTrustpilot' },
+      { name: 'BBB & Facebook Feedback',        amount: '$25',  type: 'reviewsBbbFb' },
+      { name: 'Highest Outbound Dial Count',    amount: '$200', type: 'outbound' },
+      { name: 'Top Total Handle Time (RingCentral)', amount: '$200', type: 'handleTime' },
+      { name: 'Highest Term Sheets Issued',     amount: '$200', type: 'termSheets' },
+      { name: 'Top First Load Factored Volume', amount: '$200', type: 'firstLoad' },
+      { name: 'Highest Lead/Ins Quotes Provided', amount: '$200', type: 'leadIns' },
+      { name: 'Top Total Policies Bound',       amount: '$200', type: 'policies' },
+      { name: 'Highest Overall Premium Written', amount: '$200', type: 'premium' },
+      { name: 'Factoring Accounts Converted During Renewal', amount: '$400', type: 'factoringWon' }
+    ],
+    REVIEWS: { google: {}, trustpilot: {}, bbbfb: {} }   // per-agent, typed in Settings
+  },
+
+  // Agents — names EXACTLY as they appear in the first column of the meeting
+  // table. rcExtension = the agent's RingCentral ID (the LONG number, e.g.
+  // 62552950012 — from the listRingCentralExtensions toolbox helper).
+  // ghlUserId is only needed for the Momentum API (Part C).
+  AGENTS: [
+    { name: 'Daisy May',         rcExtension: '', ghlUserId: '' },
+    { name: 'Ella Shaw',         rcExtension: '', ghlUserId: '' },
+    { name: 'Macy Norman',       rcExtension: '', ghlUserId: '' },
+    { name: 'Mark Brown',        rcExtension: '', ghlUserId: '' },
+    { name: 'Matthew Rademaker', rcExtension: '', ghlUserId: '' },
+    { name: 'Mitch Kean',        rcExtension: '', ghlUserId: '' },
+    { name: 'Todd Parker',       rcExtension: '', ghlUserId: '' },
+    { name: 'Mason Morris',      rcExtension: '', ghlUserId: '' }
+  ],
+
+  // ---- RingCentral (calls + handle time) — guide Part B ----
+  RINGCENTRAL: {
+    ENABLED: false,
+    SERVER: 'https://platform.ringcentral.com',
+    CLIENT_ID: '',
+    CLIENT_SECRET: '',
+    JWT: '',
+    ONLY_COUNT_ANSWERED: true,      // count calls that actually connected
+    SOCIAL_MEDIA_NUMBER: ''         // e.g. '+18175550100' — inbound calls
+                                    // answered on this number fill the
+                                    // "Social Media Line Answered" column.
+                                    // Find it: listRingCentralPhoneNumbers.
+  },
+
+  // ---- Points (auto-calculated from RingCentral data) ----
+  POINTS: {
+    AUTO: true,                  // compute Points Earned + Points Possible
+    DAILY_TARGET: 700,           // points possible per working day
+    PER_OUTBOUND_CALL: 1,        // points per answered outbound call
+    PER_TALK_MINUTE: 4,          // points per minute of talk time
+    INCLUDE_MEETING_DAY: true    // true = every working day so far this month (incl. today) x 700
+  },
+
+  // ---- First Load Factored — from a Google Sheet (guide Part D) ----
+  FIRST_LOAD_SHEET: {
+    ENABLED: false,
+    SPREADSHEET_ID: '',             // full URL also accepted (auto-cleaned)
+    TAB_NAME: 'Sheet1',
+    AGENT_COLUMN: 'A',
+    VALUE_COLUMN: 'B'
+    // If an agent appears more than once, the LAST row wins.
+  },
+
+  // ---- Momentum CRM columns (guide Part C) ----
+  // MODE: 'off' (manual) | 'sheet' (read from a Google Sheet tab) | 'api'
+  MOMENTUM: {
+    MODE: 'off',
+    API_BASE: 'https://services.leadconnectorhq.com',
+    API_TOKEN: '',                  // Private Integration token (PIT-...)
+    LOCATION_ID: '',                // sub-account (location) ID — auto-detected if empty
+    // Which CRM pipeline + stage (+ optional status) fills which doc column.
+    // window: 'all' = whole board as of now, 'month' = only items touched this month.
+    PIPELINE_MAP: {
+      'Term Sheets':     { pipeline: 'Factoring Prospect',     stage: 'Follow up',   status: '',     window: 'all' },
+      'Lead/Ins Quotes': { pipeline: 'Insurance Quote Needed', stage: 'Follow up',   status: '',     window: 'all' },
+      'Policies Bound':  { pipeline: 'Insurance Quote Needed', stage: 'Closed sale', status: 'won', window: 'month' },
+      'Premium Written': { pipeline: 'Insurance Quote Needed', stage: 'Closed sale', status: 'won', window: 'month' }
+    },
+    QUOTE_CARRIERS: ['Progressive', 'Geico', 'Canal', 'Cover Badger', 'Cover Whale', 'Dynamic'],
+    STAGE_TO_COLUMN: {},            // legacy, unused
+    SHEET: {
+      SPREADSHEET_ID: '',
+      TAB_NAME: 'Momentum',
+      AGENT_COLUMN: 'A'
+    }
+  },
+
+  // ---- Header behaviour ----
+  HEADER: {
+    PUT_DATE_IN_HEADER: true        // "Updated on Wed, Sep 16, 2026 (Mon, Wed, Fri)"
+  }
+};
+
+/*===============================================================================
+  2) CONSTANTS + SETTINGS STORE — no need to edit below this line
+===============================================================================*/
+
+const TZ = 'America/New_York';            // Eastern Time (auto-handles DST)
+const MEETING_TITLE_SUFFIX = 'Agent Training Meeting';
+const CONFIG_KEY = 'QP_CONFIG';
+
+const SHEET_FIELD_MATCHERS = [
+  { field: 'Term Sheets',                test: /term\s*sheet/i },
+  { field: 'Lead/Ins Quotes',            test: /lead\s*\/?\s*ins/i },
+  { field: 'Premium Finance Quotes',     test: /premium\s*finance/i },
+  { field: 'Policies Bound',             test: /policies?\s*bound/i },
+  { field: 'Premium Written',            test: /premium\s*written/i },
+  { field: 'Points Earned',              test: /points?\s*earned/i },
+  { field: 'Points Possible (MTD)',      test: /points?\s*possible/i },
+  { field: 'Social Media Line Answered', test: /social\s*media/i }
+];
+
+const FIELD_TO_COLKEY = {
+  'Term Sheets': 'termSheets',
+  'Lead/Ins Quotes': 'leadIns',
+  'Premium Finance Quotes': 'premFin',
+  'Policies Bound': 'policies',
+  'Premium Written': 'premWritten',
+  'Points Earned': 'pointsEarned',
+  'Points Possible (MTD)': 'pointsPossible',
+  'Social Media Line Answered': 'social'
+};
+
+// Reads the settings saved by the Dashboard (if any), merged over the
+// defaults, with folder/sheet IDs cleaned (full URLs also work).
+function getCfg_() {
+  let cfg = DEFAULT_CONFIG;
+  try {
+    const raw = PropertiesService.getScriptProperties().getProperty(CONFIG_KEY);
+    if (raw) cfg = deepMerge_(DEFAULT_CONFIG, JSON.parse(raw));
+  } catch (e) { /* fall back to defaults */ }
+  cfg = JSON.parse(JSON.stringify(cfg));
+  cfg.PARENT_FOLDER_ID = extractFolderId_(cfg.PARENT_FOLDER_ID);
+  if (cfg.FIRST_LOAD_SHEET) {
+    cfg.FIRST_LOAD_SHEET.SPREADSHEET_ID = extractSpreadsheetId_(cfg.FIRST_LOAD_SHEET.SPREADSHEET_ID);
+  }
+  if (cfg.MOMENTUM && cfg.MOMENTUM.SHEET) {
+    cfg.MOMENTUM.SHEET.SPREADSHEET_ID = extractSpreadsheetId_(cfg.MOMENTUM.SHEET.SPREADSHEET_ID);
+  }
+  if (cfg.MOMENTUM && cfg.MOMENTUM.LOCATION_ID !== undefined) {
+    cfg.MOMENTUM.LOCATION_ID = sanitizeLocationId_(cfg.MOMENTUM.LOCATION_ID);
+  }
+  // v2.9.3: correct the first mapping defaults to the CRM's real names
+  // ("Factoring Prospect" pipeline, "Closed sale" stage). Only values still
+  // holding the old defaults are touched — user edits are never overwritten.
+  if (cfg.MOMENTUM && cfg.MOMENTUM.PIPELINE_MAP) {
+    const pm = cfg.MOMENTUM.PIPELINE_MAP;
+    const fixMap_ = function (col, field, was, now) {
+      if (pm[col] && pm[col][field] === was) pm[col][field] = now;
+    };
+    fixMap_('Term Sheets', 'pipeline', 'Factoring', 'Factoring Prospect');
+    fixMap_('Policies Bound', 'stage', 'Closed', 'Closed sale');
+    fixMap_('Premium Written', 'stage', 'Closed', 'Closed sale');
+  }
+  // v2.11: Points Possible counts EVERY working day so far this month
+  // (incl. today) — user-confirmed rule.
+  if (cfg.POINTS && cfg.POINTS.INCLUDE_MEETING_DAY === false) {
+    cfg.POINTS.INCLUDE_MEETING_DAY = true;
+  }
+  return cfg;
+}
+
+function saveCfg_(cfg) {
+  PropertiesService.getScriptProperties()
+    .setProperty(CONFIG_KEY, JSON.stringify(cfg || {}));
+}
+
+function deepMerge_(base, over) {
+  const out = {};
+  const keys = {};
+  Object.keys(base || {}).forEach(function (k) { keys[k] = true; });
+  Object.keys(over || {}).forEach(function (k) { keys[k] = true; });
+  Object.keys(keys).forEach(function (k) {
+    const b = (base || {})[k];
+    const o = (over || {})[k];
+    if (o === undefined) out[k] = b;
+    else if (b && typeof b === 'object' && !Array.isArray(b) &&
+             o && typeof o === 'object' && !Array.isArray(o)) {
+      out[k] = deepMerge_(b, o);
+    } else {
+      out[k] = o;
+    }
+  });
+  return out;
+}
+
+// Accepts a bare ID, "ID/edit?gid=0#gid=0", or a full URL -> returns the ID.
+function extractSpreadsheetId_(v) {
+  const s = String(v || '').trim();
+  if (!s) return '';
+  const m = s.match(/\/d\/([a-zA-Z0-9_-]+)/);
+  if (m) return m[1];
+  if (/^https?:/i.test(s)) return s;
+  return s.split(/[\/?#]/)[0];
+}
+
+// Accepts a bare ID or a full Drive folder URL -> returns the ID.
+function extractFolderId_(v) {
+  const s = String(v || '').trim();
+  if (!s) return '';
+  const m = s.match(/\/folders\/([a-zA-Z0-9_-]+)/);
+  if (m) return m[1];
+  if (/^https?:/i.test(s)) return s;
+  return s.split(/[\/?#]/)[0];
+}
+
+/*===============================================================================
+  3) MAIN — run manually, from the Mon/Wed/Fri trigger, or from the Dashboard
+===============================================================================*/
+
+// forDate (optional): a Date to build the doc for a DIFFERENT day — used by the
+// dashboard's "create for date" feature (backfilling a past day works too).
+function createMeetingPack(forDate) {
+  const summary = { lines: [], problems: [] };
+  try {
+    const CONFIG = getCfg_();
+    if (!CONFIG.PARENT_FOLDER_ID || String(CONFIG.PARENT_FOLDER_ID).indexOf('PASTE') === 0) {
+      summary.problems.push('Meetings folder ID is not configured. Open the Dashboard -> Settings -> "Meetings folder ID", paste the ID (or the folder URL), Save, then run again.');
+      sendReport_(false, 'not configured', '', summary);
+      return { ok: false, docName: '', link: '', lines: summary.lines, problems: summary.problems };
+    }
+    const now = (forDate instanceof Date && !isNaN(forDate.getTime())) ? forDate : new Date();
+    const stamp = Utilities.formatDate(now, TZ, 'MMddyy');   // e.g. 091626
+    const docName = stamp + ' ' + MEETING_TITLE_SUFFIX;
+
+    const parent = DriveApp.getFolderById(CONFIG.PARENT_FOLDER_ID);
+    summary.lines.push('Meetings folder: ' + parent.getName());
+
+    // -- 1. today's dated folder ----------------------------------------------
+    const folder = getOrCreateFolder_(parent, docName);
+
+    // -- 2. the doc: reuse today's if it exists, else copy the previous one ---
+    let docFile = findMeetingDocIn_(folder);
+    if (!docFile) {
+      const previous = findPreviousMeetingDoc_(parent, stamp);
+      if (previous) {
+        docFile = previous.makeCopy(docName, folder);
+        summary.lines.push('Copied "' + previous.getName() + '" -> "' + docName + '"');
+      } else {
+        docFile = createBlankMeetingDoc_(docName, folder);
+        summary.lines.push('No previous meeting doc found — created a fresh one.');
+      }
+    } else {
+      summary.lines.push("Today's doc already existed — refreshed it.");
+    }
+
+    const doc = DocumentApp.openById(docFile.getId());
+
+    // -- 3. header: "Updated on" = the REAL update date (EST) ---------------
+    updateHeader_(doc, now, summary, new Date());
+
+    // -- 4. gather data from all sources ---------------------------------------
+    const data = collectData_(now, summary);
+
+    // -- 5. write the table ----------------------------------------------------
+    fillTable_(doc, data, now, summary);
+
+    // -- 5b. page-2 bonus contest table — never blocks the main doc ----------
+    try {
+      const contest = collectContestData_(now, summary);
+      if (contest) fillBonusTable_(doc, contest, summary);
+    } catch (e5) {
+      summary.problems.push('Bonus table: ' + (e5 && e5.message ? e5.message : e5));
+    }
+    doc.saveAndClose();
+
+    summary.lines.unshift('MEETING DOC READY: ' + docName);
+    sendReport_(true, docName, docFile.getUrl(), summary);
+    return { ok: true, docName: docName, link: docFile.getUrl(),
+             lines: summary.lines, problems: summary.problems };
+  } catch (err) {
+    summary.problems.push('FATAL: ' + (err && err.message ? err.message : err));
+    sendReport_(false, 'run failed', '', summary);
+    return { ok: false, docName: '', link: '',
+             lines: summary.lines, problems: summary.problems };
+  }
+}
+
+/*===============================================================================
+  4) SCHEDULE — run installSchedule() once, or use the Dashboard
+===============================================================================*/
+
+function installSchedule() {
+  removeSchedule();
+  [ScriptApp.WeekDay.MONDAY,
+   ScriptApp.WeekDay.WEDNESDAY,
+   ScriptApp.WeekDay.FRIDAY].forEach(function (day) {
+    ScriptApp.newTrigger('createMeetingPack')
+      .timeBased()
+      .onWeekDay(day)
+      .atHour(5)        // 5:00–5:15 AM Eastern => before the 7 AM ET deadline
+      .nearMinute(15)
+      .create();
+  });
+}
+
+function removeSchedule() {
+  ScriptApp.getProjectTriggers().forEach(function (t) {
+    if (t.getHandlerFunction() === 'createMeetingPack') ScriptApp.deleteTrigger(t);
+  });
+}
+
+/*===============================================================================
+  5) DRIVE HELPERS
+===============================================================================*/
+
+function getOrCreateFolder_(parent, name) {
+  const it = parent.getFoldersByName(name);
+  return it.hasNext() ? it.next() : parent.createFolder(name);
+}
+
+function findMeetingDocIn_(folder) {
+  const it = folder.getFilesByType(MimeType.GOOGLE_DOCS);
+  let fallback = null;
+  while (it.hasNext()) {
+    const f = it.next();
+    if (f.getName().indexOf(MEETING_TITLE_SUFFIX) > -1) return f;
+    if (!fallback) fallback = f;
+  }
+  return fallback;
+}
+
+// Most recent PREVIOUS meeting doc: dated sibling folders first, then dated
+// docs sitting directly inside the parent folder.
+function findPreviousMeetingDoc_(parent, todayStamp) {
+  let bestFolder = null, bestStamp = null;
+  const folders = parent.getFolders();
+  while (folders.hasNext()) {
+    const f = folders.next();
+    const m = f.getName().match(/(\d{6})/);
+    if (!m || m[1] >= todayStamp) continue;
+    if (!bestStamp || m[1] > bestStamp) { bestStamp = m[1]; bestFolder = f; }
+  }
+  if (bestFolder) {
+    const d = findMeetingDocIn_(bestFolder);
+    if (d) return d;
+  }
+  let fbFile = null, fbStamp = null;
+  const files = parent.getFilesByType(MimeType.GOOGLE_DOCS);
+  while (files.hasNext()) {
+    const file = files.next();
+    const m = file.getName().match(/(\d{6})/);
+    if (!m || m[1] >= todayStamp) continue;
+    if (!fbStamp || m[1] > fbStamp) { fbStamp = m[1]; fbFile = file; }
+  }
+  return fbFile;
+}
+
+function createBlankMeetingDoc_(name, folder) {
+  const doc = DocumentApp.create(name);
+  const file = DriveApp.getFileById(doc.getId());
+  folder.addFile(file);
+  DriveApp.getRootFolder().removeFile(file);
+  return file;
+}
+
+/*===============================================================================
+  6) HEADER — "Updated on ..." + "Production Month (...)"
+===============================================================================*/
+
+function updateHeader_(doc, docDate, summary, updatedOn) {
+  const CONFIG = getCfg_();
+  // "Updated on" always shows the REAL date of this update (Eastern Time),
+  // even when refreshing an older doc; the Production Month follows the doc.
+  const when = (updatedOn instanceof Date && !isNaN(updatedOn.getTime())) ? updatedOn : new Date();
+  const dayName   = Utilities.formatDate(when, TZ, 'EEE');
+  const longDate  = Utilities.formatDate(when, TZ, 'MMM d, yyyy');
+  const monthName = Utilities.formatDate(docDate, TZ, 'MMMM');
+
+  let touched = false;
+  const paras = doc.getBody().getParagraphs();
+  for (let i = 0; i < paras.length; i++) {
+    const t = paras[i].getText();
+    if (t.indexOf('Updated on') === -1 && t.indexOf('Production Month') === -1) continue;
+
+    const et = paras[i].editAsText();   // replaceText keeps bold formatting
+    if (CONFIG.HEADER.PUT_DATE_IN_HEADER && t.indexOf('Updated on') > -1) {
+      et.replaceText('Updated on[^)]*\\)',
+        'Updated on ' + dayName + ', ' + longDate + ' (Mon, Wed, Fri)');
+    }
+    et.replaceText('Production Month\\s*\\([^)]*\\)', 'Production Month (' + monthName + ')');
+    touched = true;
+  }
+  summary.lines.push(touched
+    ? 'Header updated (date + production month).'
+    : 'WARNING: could not find the "Updated on / Production Month" line — check the doc.');
+}
+
+/*===============================================================================
+  7) DATA COLLECTION — RingCentral + Google Sheets + Momentum
+===============================================================================*/
+
+function collectData_(now, summary) {
+  const CONFIG = getCfg_();
+  const data = {};
+  CONFIG.AGENTS.forEach(function (a) {
+    data[a.name] = { outbound: null, inbound: null, handleSec: null,
+                     socialMedia: null, firstLoad: null, cols: {} };
+  });
+
+  const fromIso = monthStartUtcIso_(now);          // month-to-date
+
+  if (CONFIG.RINGCENTRAL.ENABLED) {
+    fetchRingCentral_(data, summary, fromIso, null);
+  } else {
+    summary.lines.push('RingCentral: OFF — calls & handle time kept from the previous doc (Part B / Settings).');
+  }
+
+  if (CONFIG.FIRST_LOAD_SHEET.ENABLED) {
+    fetchFirstLoadSheet_(data, summary,
+      Utilities.formatDate(now, TZ, 'yyyy-MM') + '-01',     // month start
+      Utilities.formatDate(now, TZ, 'yyyy-MM-dd'));         // today
+  }
+
+  if (CONFIG.MOMENTUM.MODE === 'sheet') {
+    fetchMomentumSheet_(data, summary);
+  } else if (CONFIG.MOMENTUM.MODE === 'api') {
+    fetchMomentumApi_(fromIso, null, data, summary);
+  } else {
+    summary.lines.push('Momentum: OFF — Term Sheets, Quotes, Policies, Premium, Points kept from the previous doc (Part C / Settings).');
+  }
+  return data;
+}
+
+/*------------------------------------------------------------------------------
+  RingCentral — Analytics API FIRST (one request for every agent; the same
+  numbers as the Analytics Performance Report). If that is unavailable (e.g.
+  the "Analytics" scope has not been added yet), it automatically falls back
+  to the per-agent call-log API, which also builds per-day buckets for the
+  Dashboard's trend chart.
+------------------------------------------------------------------------------*/
+
+function fetchRingCentral_(data, summary, fromIso, toIso) {
+  const CONFIG = getCfg_();
+  const rc = CONFIG.RINGCENTRAL;
+  if (!rc.CLIENT_ID || !rc.CLIENT_SECRET || !rc.JWT) {
+    summary.problems.push('RingCentral is ENABLED but CLIENT_ID / CLIENT_SECRET / JWT are missing — skipped.');
+    return;
+  }
+  try {
+    const token = rcToken_(rc);
+
+    // ---- PREFERRED: Business Analytics API — ONE request for ALL agents.
+    //      Same data source as the Analytics > Performance Report, so the
+    //      numbers match it exactly. Needs the "Analytics" scope (one-time).
+    try {
+      const res = rcAnalyticsForAgents_(token, rc, fromIso, toIso, CONFIG.AGENTS);
+      let okA = 0;
+      CONFIG.AGENTS.forEach(function (agent) {
+        const s = res.byAgent[agent.name];
+        if (s && data[agent.name]) {
+          data[agent.name].outbound = s.outbound;
+          data[agent.name].inbound = s.inbound;
+          data[agent.name].handleSec = s.handleSec;
+          data[agent.name].socialMedia = s.social;
+          data[agent.name].daily = {};
+          okA++;
+        }
+      });
+      if (res.noRecord.length) {
+        summary.lines.push('RingCentral: no calls this period for ' + res.noRecord.join(', ') + ' (shown as 0).');
+      }
+      if (res.socialNote) summary.problems.push('RingCentral: ' + res.socialNote);
+      if (res.socialHow) summary.lines.push('RingCentral: Social Media Line = ' + res.socialHow + '.');
+      if (res.handleNote) summary.problems.push('RingCentral: ' + res.handleNote);
+      if (res.debug) summary.problems.push('RingCentral DIAGNOSTIC (forward this to your assistant): ' + res.debug);
+      if (res.check) summary.lines.push('RingCentral: ' + res.check);
+      summary.lines.push('RingCentral (Analytics API): ' + okA + ' agent(s) updated' +
+        (toIso ? ' Custom range.' : ' Range: month to date.'));
+      return;
+    } catch (e) {
+      summary.problems.push('RingCentral Analytics API failed (' + e + ') — used the call-log API instead. ' +
+        'FIX: in the RingCentral Developer Console open your app, add the "Analytics" scope, save. ' +
+        'After that the numbers will match your Analytics Performance Report.');
+    }
+
+    // ---- FALLBACK: per-agent call-log (older method — numbers may differ
+    //      from the Analytics Performance Report).
+    let ok = 0, fail = 0;
+    CONFIG.AGENTS.forEach(function (agent) {
+      if (!agent.rcExtension) {
+        summary.problems.push('No RingCentral ID set for ' + agent.name + '.');
+        fail++;
+        return;
+      }
+      try {
+        const s = rcStatsForExtension_(token, agent.rcExtension, fromIso, rc, toIso);
+        if (data[agent.name]) {
+          data[agent.name].outbound = s.outbound;
+          data[agent.name].inbound = s.inbound;
+          data[agent.name].handleSec = s.handleSec;
+          data[agent.name].socialMedia = s.social;
+          data[agent.name].daily = s.daily;
+        }
+        ok++;
+      } catch (e) {
+        summary.problems.push('RingCentral failed for ' + agent.name + ' (ID ' + agent.rcExtension + '): ' + e);
+        fail++;
+      }
+      Utilities.sleep(800);      // pacing between agents (rate-limit safety)
+    });
+    summary.lines.push('RingCentral (call-log fallback): ' + ok + ' agent(s) updated' + (fail ? ', ' + fail + ' failed — see problems.' : '.') +
+      (toIso ? ' Custom range.' : ' Range: month to date.'));
+  } catch (e) {
+    summary.problems.push('RingCentral login failed: ' + e);
+  }
+}
+
+function rcToken_(rc) {
+  const resp = UrlFetchApp.fetch(rc.SERVER + '/restapi/oauth/token', {
+    method: 'post',
+    muteHttpExceptions: true,
+    headers: {
+      'Authorization': 'Basic ' + Utilities.base64Encode(rc.CLIENT_ID + ':' + rc.CLIENT_SECRET),
+      'Content-Type': 'application/x-www-form-urlencoded'
+    },
+    payload: {
+      grant_type: 'urn:ietf:params:oauth:grant-type:jwt-bearer',
+      assertion: rc.JWT
+    }
+  });
+  const body = JSON.parse(resp.getContentText());
+  if (resp.getResponseCode() !== 200) {
+    throw (body.error_description || body.error || 'token request failed');
+  }
+  return body.access_token;
+}
+
+// GET with automatic retry on 429 rate limits (call-log is in the "Heavy"
+// group: ~10 requests per 10 seconds — so we also pace requests slowly).
+function rcGet_(url, token) {
+  let lastResp = null;
+  for (let attempt = 0; attempt < 4; attempt++) {
+    const resp = UrlFetchApp.fetch(url, {
+      method: 'get',
+      muteHttpExceptions: true,
+      headers: { 'Authorization': 'Bearer ' + token, 'Accept': 'application/json' }
+    });
+    lastResp = resp;
+    if (resp.getResponseCode() !== 429) return resp;
+    Utilities.sleep(11000);     // wait out the 10-second window, then retry
+  }
+  return lastResp;
+}
+
+/*===============================================================================
+  Business Analytics API — ONE request returns per-user totals for EVERY user
+  at once: Total / Inbound / Outbound / Answered calls + Handle Time. This is
+  the same data source as the Analytics > Performance Report in the RingCentral
+  app, so the numbers match it exactly. Requires the "Analytics" scope.
+================================================================================*/
+
+// Builds the POST body for the aggregate request.
+//   filters: optional callFilters object (e.g. { calledNumbers: ['+1...'] })
+//   withTimers: true to also request handle-time (duration) totals.
+function rcAnalyticsBody_(fromIso, toIso, filters, withTimers, groupBy) {
+  const body = {
+    grouping: { groupBy: groupBy || 'Users' },
+    timeSettings: {
+      timeZone: TZ,
+      timeRange: { timeFrom: rcIsoMillis_(fromIso), timeTo: rcIsoMillis_(toIso) }
+    },
+    responseOptions: {
+      counters: {
+        allCalls:         { aggregationType: 'Sum' },
+        callsByDirection: { aggregationType: 'Sum' },
+        callsByResponse:  { aggregationType: 'Sum' },
+        callsByOrigin:    { aggregationType: 'Sum' },
+        callsByResult:    { aggregationType: 'Sum' },
+        callsByType:      { aggregationType: 'Sum' },
+        callsSegments:    { aggregationType: 'Sum' }
+      }
+    }
+  };
+  if (withTimers) {
+    body.responseOptions.timers = {
+      allCallsDuration:            { aggregationType: 'Sum' },
+      callsDurationByDirection:    { aggregationType: 'Sum' },
+      callsDurationByOrigin:       { aggregationType: 'Sum' },
+      callsDurationByResponse:     { aggregationType: 'Sum' },
+      callsSegmentsDuration:       { aggregationType: 'Sum' },
+      callsDurationByResult:       { aggregationType: 'Sum' },
+      callsDurationByType:         { aggregationType: 'Sum' },
+      callsDurationByCompanyHours: { aggregationType: 'Sum' }
+    };
+  }
+  if (filters) body.callFilters = filters;
+  return body;
+}
+
+// '2026-09-01T04:00:00Z' -> '2026-09-01T04:00:00.000Z' (format the API wants)
+// Minimal body for the LEGACY aggregate endpoint (older analytics API) —
+// used to recover TALK TIME if the current endpoint returns none.
+function rcLegacyAnalyticsBody_(fromIso, toIso) {
+  return {
+    grouping: { groupBy: 'Users' },
+    timeSettings: {
+      timeZone: TZ,
+      timeRange: { timeFrom: rcIsoMillis_(fromIso), timeTo: rcIsoMillis_(toIso) }
+    },
+    responseOptions: {
+      counters: {
+        allCalls:         { aggregationType: 'Sum' },
+        callsByDirection: { aggregationType: 'Sum' }
+      },
+      timers: {
+        allCallsDuration:         { aggregationType: 'Sum' },
+        callsDurationByDirection: { aggregationType: 'Sum' }
+      }
+    }
+  };
+}
+
+function rcIsoMillis_(iso) {
+  const s = String(iso || '');
+  if (/\.\d+Z$/.test(s)) return s;
+  return s.replace(/Z$/, '.000Z');
+}
+
+// POST with retry on 429 / server errors (we only make 1-2 of these per run).
+function rcPostJson_(url, token, payload) {
+  let lastResp = null;
+  for (let attempt = 0; attempt < 3; attempt++) {
+    const resp = UrlFetchApp.fetch(url, {
+      method: 'post',
+      muteHttpExceptions: true,
+      headers: {
+        'Authorization': 'Bearer ' + token,
+        'Content-Type': 'application/json',
+        'Accept': 'application/json'
+      },
+      payload: JSON.stringify(payload)
+    });
+    lastResp = resp;
+    const code = resp.getResponseCode();
+    if (code !== 429 && code < 500) return resp;
+    Utilities.sleep(6000);
+  }
+  return lastResp;
+}
+
+// Runs the aggregate request (handles pagination, max 4 pages of 200).
+// Returns the raw per-user record array.
+// Finds the Social Media call queue (call queues are "Department"-type
+// extensions). Returns {id, name, all} — "all" lists every queue found, for
+// diagnostics. Used for the Social Media Line Answered column so it matches
+// RingCentral's Queue Reporting.
+function rcFindSocialQueue_(token, rc) {
+  const url = rc.SERVER + '/restapi/v1.0/account/~/extension?type=Department&perPage=300';
+  const resp = UrlFetchApp.fetch(url, {
+    method: 'get', muteHttpExceptions: true,
+    headers: { 'Authorization': 'Bearer ' + token, 'Accept': 'application/json' }
+  });
+  if (resp.getResponseCode() !== 200) {
+    throw 'call queue list HTTP ' + resp.getResponseCode() + ' — ' + resp.getContentText().substring(0, 150);
+  }
+  const recs = (JSON.parse(resp.getContentText()).records) || [];
+  let match = null;
+  const names = [];
+  recs.forEach(function (e) {
+    names.push(String(e.name || '?') + ' (ext ' + e.extensionNumber + ')');
+    if (!match && /social/i.test(String(e.name || ''))) match = e;
+  });
+  return { id: match ? String(match.id) : '', name: match ? String(match.name) : '', all: names };
+}
+
+/* The queue's own call log — the exact data behind Queue Reporting. A call
+   counts for the ONE member who answered it: the last member leg with result
+   "Accepted" (Mark's 8:27 call, Daisy's 27s call). Missed calls are NOT
+   attributed yet — Queue Reporting credited the missed Sep 14 call to Carol
+   Fields (not a current queue member, not the last leg rung), so
+   testSocialQueue prints every leg of every call to pin that rule. The
+   queue's own master leg (to.extensionId == queue id) is never counted.
+   Returns { map: {extId -> count, 'name:...' -> count}, calls: N,
+   answered: M, parsed: 'one line per call', legs: [per-leg dump],
+   rawFirst: 'first call JSON' }. */
+function rcSocialQueueAnswered_(token, rc, queue, fromIso, toIso) {
+  const qid = String(queue.id);
+  let all = [];
+  for (let page = 1; page <= 4; page++) {
+    const url = rc.SERVER + '/restapi/v1.0/account/~/extension/' + encodeURIComponent(qid) +
+      '/call-log?view=Detailed&perPage=100&page=' + page +
+      '&dateFrom=' + encodeURIComponent(fromIso) +
+      '&dateTo=' + encodeURIComponent(toIso);
+    const resp = rcGet_(url, token);
+    if (resp.getResponseCode() !== 200) {
+      throw 'queue call-log HTTP ' + resp.getResponseCode() + ' — ' +
+        resp.getContentText().substring(0, 150);
+    }
+    const recs = (JSON.parse(resp.getContentText()).records) || [];
+    all = all.concat(recs);
+    if (recs.length < 100) break;
+    Utilities.sleep(800);
+  }
+  const map = {};
+  const parts = [];
+  const legLines = [];
+  let answeredCalls = 0;
+  all.forEach(function (call, ci) {
+    const memberLegs = (call.legs || []).filter(function (lg) {
+      const to = lg.to || {};
+      return to.extensionId && String(to.extensionId) !== qid;
+    });
+    // owner: the LAST member leg with result Accepted (the answerer)
+    let owner = null;
+    for (let i = memberLegs.length - 1; i >= 0; i--) {
+      if (/accept/i.test(String(memberLegs[i].result || ''))) { owner = memberLegs[i]; break; }
+    }
+    const extId = owner && owner.to && owner.to.extensionId ? String(owner.to.extensionId) : '';
+    const nm = owner && owner.to ? String(owner.to.name || '') : '';
+    if (owner) answeredCalls++;
+    if (extId) {
+      map[extId] = (map[extId] || 0) + 1;
+      const key = normalizeName_(nm);
+      if (key) map['name:' + key] = (map['name:' + key] || 0) + 1;
+    }
+    parts.push(String(call.startTime || '?').substring(5, 16) + ' from ' +
+      ((call.from && call.from.phoneNumber) || '?') + ' (' + String(call.result || '?') +
+      ') -> ' + (nm || 'no member') + (owner ? ' ANSWERED' : ' missed (unattributed)'));
+    // full leg dump — testSocialQueue prints it to pin the missed-call rule
+    legLines.push('CALL ' + (ci + 1) + ' of ' + all.length + ': ' + String(call.startTime || '?') +
+      ' from ' + ((call.from && call.from.phoneNumber) || '?') +
+      ' result ' + String(call.result || '?') + ' duration ' + (call.duration || 0) + 's');
+    (call.legs || []).forEach(function (lg, j) {
+      const to = lg.to || {};
+      legLines.push('  leg ' + (j + 1) + ': ' + (to.name || '?') + ' | id ' + (to.extensionId || '?') +
+        ' | ' + String(lg.result || '?') + ' | ' + (lg.duration || 0) + 's / ' + (lg.durationMs || 0) + 'ms' +
+        ' | start ' + String(lg.startTime || '?') + ' | ' + String(lg.legType || '') +
+        (lg.master ? ' | MASTER' : ''));
+    });
+  });
+  const parsed = all.length + ' call(s): ' + (parts.join(' | ') || 'none').substring(0, 900);
+  return { map: map, calls: all.length, answered: answeredCalls, parsed: parsed,
+           legs: legLines, rawFirst: all.length ? JSON.stringify(all[0], null, 2).substring(0, 1200) : '' };
+}
+
+function rcAnalyticsRecords_(token, rc, body, path) {
+  const endpoint = path || '/analytics/calls/v1/accounts/~/aggregation/fetch';
+  let all = [];
+  for (let page = 1; page <= 4; page++) {
+    const url = rc.SERVER + endpoint + '?page=' + page + '&perPage=200';
+    const resp = rcPostJson_(url, token, body);
+    const code = resp.getResponseCode();
+    const text = resp.getContentText();
+    if (code !== 200) {
+      let hint = '';
+      if (code === 403 || /CMN-401|access/i.test(text)) hint = ' (the "Analytics" scope is probably missing on your RingCentral app)';
+      throw 'Analytics API HTTP ' + code + hint + ' — ' + text.substring(0, 200);
+    }
+    const parsed = JSON.parse(text);
+    const recs = (parsed.data && parsed.data.records) || parsed.records ||
+                 (Array.isArray(parsed.data) ? parsed.data : []);
+    all = all.concat(recs);
+    if (recs.length < 200) break;
+    Utilities.sleep(1200);
+  }
+  return all;
+}
+
+// Turns one raw analytics record into plain numbers. Field-name variations
+// (inbound/Inbound, values/duration/...) are all tolerated.
+function rcParseAnalyticsRecord_(rec) {
+  const info = (rec && rec.info) || {};
+  const c = (rec && rec.counters) || {};
+  const t = (rec && rec.timers) || {};
+
+  const vals = function (o) { return (o && o.values) ? o.values : (o || {}); };
+  const pick = function (o, keys) {
+    for (let i = 0; i < keys.length; i++) {
+      if (o[keys[i]] !== undefined && o[keys[i]] !== null && !isNaN(Number(o[keys[i]]))) {
+        return Number(o[keys[i]]);
+      }
+    }
+    return 0;
+  };
+  const sumVals = function (o) {
+    if (o === null || o === undefined) return 0;
+    if (typeof o === 'number') return isNaN(o) ? 0 : o;
+    if (typeof o === 'object') {
+      let s = 0;
+      for (const k in o) { const n = Number(o[k]); if (!isNaN(n)) s += n; }
+      return s;
+    }
+    const n = Number(o);
+    return isNaN(n) ? 0 : n;
+  };
+  // Some responses return milliseconds. A month of talk time can never
+  // exceed 10,000,000 seconds, so anything bigger is treated as milliseconds.
+  const fixUnits = function (sec) { return sec > 10000000 ? Math.round(sec / 1000) : Math.round(sec); };
+
+  const dirV   = vals(c.callsByDirection);
+  const respV  = vals(c.callsByResponse);
+  const origV  = vals(c.callsByOrigin);
+  const resV   = vals(c.callsByResult);
+  // The API returns timers under SHORT names (allCalls, callsByDirection,
+  // callsSegments, ...) even though the request uses "...Duration" names.
+  // Accept both.
+  const durV   = vals(t.allCalls || t.allCallsDuration);
+  const durDirV = vals(t.callsByDirection || t.callsDurationByDirection);
+  const segV   = vals(t.callsSegments || t.callsSegmentsDuration);
+  const respDurV = vals(t.callsByResponse || t.callsDurationByResponse);
+
+  // --- talk time: accept whichever timer shape RingCentral returns --------
+  let handleRaw = sumVals(durV) || sumVals(t.allCalls) || sumVals(t.allCallsDuration);
+  if (!handleRaw) {
+    handleRaw = (pick(durDirV, ['outbound', 'Outbound']) + pick(durDirV, ['inbound', 'Inbound'])) || sumVals(durDirV);
+  }
+  if (!handleRaw) {
+    // segment durations: live talk + holds/parks/transfers = engaged time
+    handleRaw = pick(segV, ['livetalk', 'liveTalk', 'LiveTalk', 'talk']) +
+                pick(segV, ['holds', 'hold', 'Holds']) +
+                pick(segV, ['parks', 'park', 'Parks']) +
+                pick(segV, ['transfers', 'transfer', 'Transfers']);
+  }
+  if (!handleRaw) handleRaw = sumVals(segV);
+  if (!handleRaw) {
+    handleRaw = sumVals(respDurV) || sumVals(vals(t.callsByOrigin || t.callsDurationByOrigin)) ||
+                sumVals(vals(t.callsByResult || t.callsDurationByResult)) ||
+                sumVals(vals(t.callsByType || t.callsDurationByType));
+  }
+
+  const inb  = pick(dirV, ['inbound', 'Inbound']);
+  const outb = pick(dirV, ['outbound', 'Outbound']);
+  const liveTalkSec = fixUnits(pick(segV, ['liveTalk', 'livetalk', 'LiveTalk', 'talk']));
+  return {
+    id:    String((rec && rec.key) || info.id || info.extensionId || ''),
+    name:  String(info.name || ''),
+    ext:   String(info.extensionNumber || ''),
+    totalCalls:  (inb + outb) || pick(vals(c.allCalls), ['total', 'Total', 'allCalls']) || sumVals(vals(c.allCalls)),
+    inbound:     inb,
+    outbound:    outb,
+    answered:    pick(respV, ['answered', 'Answered']),
+    originInternal:  pick(origV, ['internal', 'Internal']),
+    originExternal:  pick(origV, ['external', 'External']),
+    resultMissed:    pick(resV, ['missed', 'Missed']),
+    resultVoicemail: pick(resV, ['voicemail', 'Voicemail']),
+    handleSec:   fixUnits(handleRaw),
+    handleSecOut: fixUnits(pick(durDirV, ['outbound', 'Outbound'])),
+    liveTalkSec: liveTalkSec
+  };
+}
+
+/* Fetches per-user aggregates with ONE request, plus (if a Social Media line
+   number is set) ONE more request for calls answered on that line, and maps
+   everything onto the agents by RingCentral ID (falls back to name).
+   Returns { byAgent: { name -> stats }, noRecord: [names], socialNote: '' } */
+function rcAnalyticsForAgents_(token, rc, fromIso, toIso, agents) {
+  const nowIso = Utilities.formatDate(new Date(), 'UTC', "yyyy-MM-dd'T'HH:mm:ss'Z'");
+  let toIsoFixed = toIso || nowIso;
+  if (new Date(toIsoFixed).getTime() > Date.now()) toIsoFixed = nowIso;  // RC ANL-302: timeTo cannot be in the future
+  const records = rcAnalyticsRecords_(token, rc, rcAnalyticsBody_(fromIso, toIsoFixed, null, true));
+  const parsed = records.map(rcParseAnalyticsRecord_);
+
+  // An empty response must never wipe the table to 0s — treat as failure.
+  if (!parsed.length) {
+    throw 'Analytics API returned an empty response (no user records)';
+  }
+
+  // --- if call COUNTS came back but TALK TIME did not, retry through the
+  //     legacy aggregate endpoint before giving up -------------------------
+  let handleNote = '';
+  const anyCalls = parsed.some(function (p) { return (p.inbound + p.outbound) > 0; });
+  let anyHandle = parsed.some(function (p) { return p.handleSec > 0; });
+  if (anyCalls && !anyHandle) {
+    let rescued = false;
+    try {
+      const legacy = rcAnalyticsRecords_(token, rc, rcLegacyAnalyticsBody_(fromIso, toIsoFixed),
+        '/analytics/phone/performance/v1/accounts/~/calls/aggregate').map(rcParseAnalyticsRecord_);
+      const lById = {}, lByName = {};
+      legacy.forEach(function (p) {
+        if (p.id) lById[p.id] = p;
+        if (p.name) lByName[normalizeName_(p.name)] = p;
+      });
+      parsed.forEach(function (p) {
+        const m = (p.id && lById[p.id]) || lByName[normalizeName_(p.name)];
+        if (m && m.handleSec > 0) {
+          p.handleSec = m.handleSec;
+          if (m.handleSecOut) p.handleSecOut = m.handleSecOut;
+        }
+      });
+      rescued = parsed.some(function (p) { return p.handleSec > 0; });
+    } catch (e2) { /* legacy endpoint unavailable — dump will reveal why */ }
+    if (!rescued) {
+      handleNote = 'Handle Time came back 0 from RingCentral for every agent. ' +
+        'Run dumpAnalyticsResponse (toolbox) and send the output to your assistant so talk time can be wired in.';
+    }
+  }
+
+  // --- Social Media Line Answered ------------------------------------------
+  // SOURCE (v2.12.6, confirmed against the user's full Queue Reporting
+  // screenshot): the Social Media Lead queue's OWN call log. A call counts
+  // for the ONE member who answered it (leg result "Accepted") — verified
+  // row-for-row: Mark 1 (8:27), Daisy 1 (27s), all other agents 0. The
+  // missed Sep 14 call belongs to Carol Fields (not a doc agent) by
+  // RingCentral's own rule, which is still being pinned — missed calls are
+  // NOT attributed to anyone for now (they would not change a doc number
+  // today). testSocialQueue prints every leg of every call to finish this.
+  let socialMap = null;             // null = leave the doc cells untouched
+  let socialNote = '';
+  let socialRawFirst = null;
+  let socialParsed = '';
+  let socialHow = '';
+  const socialNum = normalizePhone_(rc.SOCIAL_MEDIA_NUMBER);
+  try {
+    const q = rcFindSocialQueue_(token, rc);
+    if (q && q.id) {
+      const sq = rcSocialQueueAnswered_(token, rc, q, fromIso, toIsoFixed);
+      socialMap = sq.map;
+      socialHow = 'calls answered from the "' + q.name + '" queue — ' + sq.answered + ' of ' +
+        sq.calls + ' call(s) this month (per Queue Reporting)';
+      socialRawFirst = sq.rawFirst;
+      socialParsed = sq.parsed;
+    } else {
+      socialNote = 'No call queue with "social" in its name was found' +
+        (q && q.all && q.all.length ? ' (queues: ' + q.all.join(', ').substring(0, 400) + ')' : ' (no call queues found)') + '.';
+    }
+  } catch (e) {
+    socialNote = 'Social Media queue counts unavailable (' + e + ').';
+    socialMap = null;
+  }
+
+  // --- match records to agents: ID first, then name ---
+  const byId = {}, byName = {};
+  parsed.forEach(function (p) {
+    if (p.id) byId[p.id] = p;
+    if (p.name) byName[normalizeName_(p.name)] = p;
+  });
+
+  const byAgent = {}, noRecord = [];
+  agents.forEach(function (a) {
+    const p = (a.rcExtension && byId[String(a.rcExtension)]) || byName[normalizeName_(a.name)] || null;
+    if (!p) {
+      byAgent[a.name] = { outbound: 0, inbound: 0, answered: 0, handleSec: 0, handleSecOut: 0, social: 0 };
+      noRecord.push(a.name);
+      return;
+    }
+    let social = null;              // null = leave the doc cell untouched
+    if (socialMap) {
+      social = (p.id && socialMap[p.id] !== undefined ? socialMap[p.id] : 0) ||
+               (socialMap['name:' + normalizeName_(p.name)] !== undefined ? socialMap['name:' + normalizeName_(p.name)] : 0);
+    }
+    byAgent[a.name] = {
+      outbound: p.outbound, inbound: p.inbound, answered: p.answered,
+      handleSec: p.handleSec, handleSecOut: p.handleSecOut, social: social
+    };
+  });
+  // None of the API's user records matched your agents — do not zero the table.
+  if (noRecord.length === agents.length && agents.length > 0) {
+    throw 'Analytics API returned ' + parsed.length + ' user record(s) but NONE matched your agents ' +
+      'by RingCentral ID or name — not overwriting the table. RAW RECORD 1: ' +
+      String(JSON.stringify(records[0])).substring(0, 1800);
+  }
+  // Everything matched but every value is 0 — almost certainly a bad response;
+  // do not zero the table.
+  const allZero = agents.every(function (a) {
+    const s = byAgent[a.name];
+    return s && (s.outbound + s.inbound + s.handleSec) === 0;
+  });
+  if (agents.length && allZero) {
+    throw 'Analytics API matched your agents but every value came back 0 — not overwriting the table. ' +
+      'RAW RECORD 1: ' + String(JSON.stringify(records[0])).substring(0, 1800);
+  }
+
+  // --- diagnostics: when something is broken, carry the raw data out so the
+  //     morning email can include it (forward to assistant = instant fix) ---
+  let debug = '';
+  if (handleNote) {
+    debug = 'RAW RECORD 1: ' + String(JSON.stringify(records[0])).substring(0, 2000);
+  }
+  const socialWorked = socialMap && agents.some(function (a) {
+    return byAgent[a.name] && (byAgent[a.name].social || 0) > 0;
+  });
+  if (socialMap && !socialWorked) {
+    let cnInfo = '';
+    try {
+      const cnRecs = rcAnalyticsRecords_(token, rc,
+        rcAnalyticsBody_(fromIso, toIsoFixed, null, false, 'CompanyNumbers'));
+      cnInfo = cnRecs.map(function (r) {
+        const p = rcParseAnalyticsRecord_(r);
+        return (p.name || p.ext || p.id || '?') + '=' + p.totalCalls +
+          ' (' + p.inbound + 'in/' + p.outbound + 'out)';
+      }).join(', ').substring(0, 1200);
+    } catch (e3) { cnInfo = 'CompanyNumbers request failed: ' + e3; }
+    debug += (debug ? ' || ' : '') + 'SOCIAL LINE (' + socialNum + '): ' +
+      (socialRawFirst ? socialRawFirst.substring(0, 1200) : 'request returned NO user records') +
+      ' || SOCIAL PER USER: ' + (socialParsed || 'none') +
+      ' || COMPANY NUMBERS (calls per number): ' + cnInfo;
+  }
+  if (debug) {
+    debug += ' || PARSED USERS: ' + parsed.map(function (p) {
+      return p.name + ' ' + p.totalCalls + 'calls/' + p.handleSec + 's';
+    }).join('; ').substring(0, 1200);
+  }
+
+  // One compact line so the handle-time / inbound definitions can be
+  // verified against the Analytics Performance Report.
+  let check = '';
+  for (let i = 0; i < agents.length; i++) {
+    const p0 = (agents[i].rcExtension && byId[String(agents[i].rcExtension)]) ||
+               byName[normalizeName_(agents[i].name)];
+    if (p0 && (p0.inbound + p0.outbound) > 0) {
+      check = 'verify vs Analytics report — ' + p0.name + ': handle ' + secondsToHMS_(p0.handleSec) +
+        ' (out ' + secondsToHMS_(p0.handleSecOut) + ', liveTalk ' + secondsToHMS_(p0.liveTalkSec) + ')' +
+        ' | inbound ' + p0.inbound + ' (internal ' + p0.originInternal + ' / external ' + p0.originExternal + ')' +
+        ' | answered ' + p0.answered;
+      break;
+    }
+  }
+  return { byAgent: byAgent, noRecord: noRecord, socialNote: socialNote,
+           handleNote: handleNote, debug: debug, check: check, socialHow: socialHow };
+}
+
+/*------------------------------------------------------------------------------
+  Fallback: per-agent call-log API (older method — used only while the
+  "Analytics" scope is missing, or if the Analytics API is unavailable).
+------------------------------------------------------------------------------*/
+
+function rcStatsForExtension_(token, ext, fromIso, rc, toIso) {
+  const stats = { outbound: 0, inbound: 0, handleSec: 0, social: 0, daily: {} };
+  const socialNum = normalizePhone_(rc.SOCIAL_MEDIA_NUMBER);  // "(833) 762-3464" -> "+18337623464"
+  ['Inbound', 'Outbound'].forEach(function (dir) {
+    let page = 1;
+    while (page < 100) {                                  // hard safety cap
+      let url = rc.SERVER + '/restapi/v1.0/account/~/extension/' + encodeURIComponent(ext) +
+        '/call-log?view=Detailed&direction=' + dir + '&dateFrom=' + fromIso;
+      if (toIso) url += '&dateTo=' + toIso;
+      url += '&perPage=1000&page=' + page;
+      const resp = rcGet_(url, token);
+      if (resp.getResponseCode() !== 200) {
+        throw 'call-log HTTP ' + resp.getResponseCode() + ' — ' + String(resp.getContentText()).substring(0, 200);
+      }
+      const body = JSON.parse(resp.getContentText());
+      (body.records || []).forEach(function (r) {
+        const answered = rcIsAnswered_(r.result);
+        const dur = Number(r.duration || r.billDuration || 0);   // seconds
+        const bucket = dayBucket_(stats.daily, r.startTime);
+        if (answered || !rc.ONLY_COUNT_ANSWERED) {
+          stats[dir.toLowerCase()] += 1;
+          if (bucket) bucket[dir.toLowerCase()] = (bucket[dir.toLowerCase()] || 0) + 1;
+        }
+        if (answered) {
+          stats.handleSec += dur;
+          if (bucket) bucket.sec = (bucket.sec || 0) + dur;
+          if (dir === 'Inbound' && socialNum && r.to &&
+              normalizePhone_(r.to.phoneNumber) === socialNum) stats.social += 1;
+        }
+      });
+      Utilities.sleep(1200);                              // rate-limit pacing
+      if (body.navigation && body.navigation.nextPage) page++;
+      else break;
+    }
+  });
+  return stats;
+}
+
+// RingCentral spells "answered" a few different ways depending on call type.
+function rcIsAnswered_(result) {
+  const r = String(result || '').toLowerCase();
+  return r === 'answered' || r === 'accepted' || r === 'callaccepted';
+}
+
+// "(833) 762-3464" / "833-762-3464" / "+1 833 762 3464" -> "+18337623464"
+function normalizePhone_(p) {
+  if (!p) return '';
+  let d = String(p).replace(/[^0-9]/g, '');
+  if (!d) return '';
+  if (d.length === 10) d = '1' + d;      // assume US number without country code
+  if (d.length === 11 && d.charAt(0) === '1') return '+1' + d.substring(1);
+  return '+' + d;
+}
+
+// Buckets a call into its Eastern-Time calendar day, for trend charts.
+function dayBucket_(daily, startTimeIso) {
+  if (!startTimeIso) return null;
+  const key = Utilities.formatDate(new Date(startTimeIso), TZ, 'yyyy-MM-dd');
+  if (!daily[key]) daily[key] = { in: 0, out: 0, sec: 0 };
+  return daily[key];
+}
+
+/*------------------------------------------------------------------------------
+  First Load Factored — simple two-column read from a Google Sheet
+------------------------------------------------------------------------------*/
+
+function fetchFirstLoadSheet_(data, summary, fromYmd, toYmd) {
+  const CONFIG = getCfg_();
+  const cfg = CONFIG.FIRST_LOAD_SHEET;
+  if (!cfg.SPREADSHEET_ID) {
+    summary.problems.push('First Load sheet is ENABLED but SPREADSHEET_ID is missing — skipped.');
+    return;
+  }
+  try {
+    const ss = SpreadsheetApp.openById(cfg.SPREADSHEET_ID);
+    let sh = ss.getSheetByName(cfg.TAB_NAME);
+    if (!sh) {
+      sh = ss.getSheets()[0];
+      if (!sh) throw 'spreadsheet has no tabs';
+      summary.problems.push('First Load: tab "' + cfg.TAB_NAME + '" not found — used the first tab "' +
+        sh.getSheetName() + '" instead. Fix the tab name in Settings if that is wrong.');
+    }
+    const values = sh.getDataRange().getValues();
+    if (!values.length) throw 'the sheet is empty';
+
+    // ---- find the header row + the "First Load Factored" date column ------
+    let headerRow = -1, flCol = -1;
+    for (let r = 0; r < Math.min(3, values.length); r++) {
+      for (let c = 0; c < values[r].length; c++) {
+        if (/first\s*load/i.test(String(values[r][c] || ''))) { headerRow = r; flCol = c; break; }
+      }
+      if (flCol >= 0) break;
+    }
+
+    // ---- find the agent column: the one containing the most agent names ---
+    let agentCol = -1, agentColHits = 0;
+    for (let c = 0; c < values[0].length; c++) {
+      if (c === flCol) continue;                     // the date column is not the agent column
+      let hits = 0;
+      for (let r = headerRow + 1; r < values.length; r++) {
+        const cell = values[r][c];
+        if (cell === '' || cell === null) continue;
+        for (const name in data) {
+          if (flMatchesAgent_(cell, name)) { hits++; break; }
+        }
+      }
+      if (hits > agentColHits) { agentColHits = hits; agentCol = c; }
+    }
+
+    if (flCol < 0 || agentCol < 0 || agentColHits === 0) {
+      let preview = '';
+      for (let r = 0; r < Math.min(values.length, 8); r++) {
+        preview += ' | r' + (r + 1) + ': ' +
+          values[r].slice(0, 8).map(function (v) { return v === '' ? '·' : String(v); }).join(' ~ ');
+      }
+      summary.problems.push('First Load: could not find the agent names in any column (date column found: ' +
+        (flCol >= 0 ? 'YES' : 'NO') + '). Run dumpFirstLoadSheet (toolbox) and send the output to your assistant. Preview:' +
+        preview.substring(0, 500));
+      return;
+    }
+
+    // ---- count each agent's First Loads factored inside the date window ---
+    const from = fromYmd || Utilities.formatDate(new Date(), TZ, 'yyyy-MM') + '-01';
+    const to = toYmd || Utilities.formatDate(new Date(), TZ, 'yyyy-MM-dd');
+    for (const name in data) data[name].firstLoad = 0;
+    let counted = 0, rowsWithAgent = 0;
+    for (let r = headerRow + 1; r < values.length; r++) {
+      const cell = values[r][agentCol];
+      for (const name in data) {
+        if (!flMatchesAgent_(cell, name)) continue;
+        rowsWithAgent++;
+        const key = flDateKey_(values[r][flCol]);
+        if (key && key >= from && key <= to) { data[name].firstLoad++; counted++; }
+        break;                                      // one row belongs to one agent
+      }
+    }
+    const flParts = [];
+    for (const name in data) {
+      if (data[name].firstLoad) flParts.push(name.split(' ')[0] + ' ' + data[name].firstLoad);
+    }
+    summary.lines.push('First Load Factored: ' + counted + ' first load(s) factored ' + from + ' to ' + to +
+      (flParts.length ? ' — ' + flParts.join(', ') : ' — no agents matched any rows') +
+      ' (agent column: "' + String(values[headerRow][agentCol] || colIndexToLetter_(agentCol)) +
+      '", date column: "' + String(values[headerRow][flCol] || 'First Load') + '", ' +
+      rowsWithAgent + ' client rows have an agent).');
+  } catch (e) {
+    summary.problems.push('First Load sheet failed: ' + e);
+  }
+}
+
+// Does this sheet cell belong to this agent? "Daisy", "Daisy May" and
+// "Daisy May (Team Lead)" all match agent "Daisy May".
+function flMatchesAgent_(cell, agentName) {
+  const c = normalizeName_(String(cell || ''));
+  if (!c) return false;
+  const a = normalizeName_(agentName);
+  if (c === a) return true;
+  if (c.indexOf(a + ' ') === 0) return true;        // cell: "Daisy May (TL)"
+  if (a.indexOf(c + ' ') === 0) return true;        // cell: "Daisy"
+  return false;
+}
+
+// A sheet cell -> 'yyyy-MM-dd' (empty string when it is not a date)
+function flDateKey_(v) {
+  if (v instanceof Date) return Utilities.formatDate(v, TZ, 'yyyy-MM-dd');
+  const s = String(v || '').trim();
+  if (!s || /^(n\/?a|no|none|-|tbd)$/i.test(s)) return '';
+  const d = new Date(s);
+  if (isNaN(d.getTime())) return '';
+  return Utilities.formatDate(d, TZ, 'yyyy-MM-dd');
+}
+
+// 0-based column index -> letter (A, B, ... AA)
+function colIndexToLetter_(i) {
+  let s = '';
+  i = i + 1;
+  while (i > 0) {
+    const m = (i - 1) % 26;
+    s = String.fromCharCode(65 + m) + s;
+    i = Math.floor((i - 1) / 26);
+  }
+  return s;
+}
+
+/*------------------------------------------------------------------------------
+  Momentum, mode 'sheet' — header row names the columns, agent column first
+------------------------------------------------------------------------------*/
+
+function fetchMomentumSheet_(data, summary) {
+  const CONFIG = getCfg_();
+  const cfg = CONFIG.MOMENTUM.SHEET;
+  if (!cfg.SPREADSHEET_ID) {
+    summary.problems.push('Momentum MODE "sheet" needs MOMENTUM.SHEET.SPREADSHEET_ID — skipped.');
+    return;
+  }
+  try {
+    const sh = SpreadsheetApp.openById(cfg.SPREADSHEET_ID).getSheetByName(cfg.TAB_NAME);
+    if (!sh) throw 'tab "' + cfg.TAB_NAME + '" not found';
+    const values = sh.getDataRange().getValues();
+
+    let hdr = -1;                                         // find header row
+    for (let r = 0; r < Math.min(values.length, 10); r++) {
+      for (let c = 0; c < values[r].length; c++) {
+        if (/agent/i.test(String(values[r][c]))) { hdr = r; break; }
+      }
+      if (hdr > -1) break;
+    }
+    if (hdr === -1) throw 'no header row found (need a cell containing "Agent")';
+
+    const aCol = colLetterToIndex_(cfg.AGENT_COLUMN);
+    const colFields = {};
+    values[hdr].forEach(function (h, c) {
+      for (let i = 0; i < SHEET_FIELD_MATCHERS.length; i++) {
+        if (SHEET_FIELD_MATCHERS[i].test.test(String(h))) { colFields[c] = SHEET_FIELD_MATCHERS[i].field; break; }
+      }
+    });
+
+    let updates = 0;
+    for (let rr = hdr + 1; rr < values.length; rr++) {
+      const agent = normalizeName_(values[rr][aCol] || '');
+      if (!agent) continue;
+      for (const name in data) {
+        if (normalizeName_(name) !== agent) continue;
+        for (const c in colFields) { data[name].cols[colFields[c]] = values[rr][c]; updates++; }
+      }
+    }
+    summary.lines.push('Momentum (from Sheet): ' + updates + ' value(s) read.');
+  } catch (e) {
+    summary.problems.push('Momentum sheet failed: ' + e);
+  }
+}
+
+/*------------------------------------------------------------------------------
+  Momentum, mode 'api' — GoHighLevel API (opportunities grouped by stage).
+  Needs API_TOKEN + PIPELINE_MAP (Settings -> Momentum). ghlUserId per agent
+  and/or the team list are used for attribution. If anything is missing it
+  safely skips and reports — never writes guessed numbers.
+------------------------------------------------------------------------------*/
+
+function fetchMomentumApi_(fromIso, toIso, data, summary, forceWindow) {
+  const CONFIG = getCfg_();
+  const m = CONFIG.MOMENTUM;
+  if (!m.API_TOKEN) { summary.problems.push('Momentum MODE "api" needs API_TOKEN — skipped.'); return; }
+  const map = m.PIPELINE_MAP || {};
+  if (!Object.keys(map).length) {
+    summary.problems.push('Momentum API: no pipeline mapping configured (Settings -> Momentum).');
+    return;
+  }
+  try {
+    // ---- location id (setting wins; otherwise auto-detected) ----
+    const locationId = ghlResolveLocationId_(m);
+    if (!locationId) {
+      summary.problems.push('Momentum: Location ID missing. Run listMomentumStages (toolbox) once — it ' +
+        'auto-detects the ID — or paste it into Settings -> Momentum.');
+      return;
+    }
+
+    // ---- pipelines + stages (names -> ids, forgiving matching) ----
+    const pResp = ghlGet_(m, '/opportunities/pipelines', 'v3', { locationId: locationId });
+    if (pResp.getResponseCode() !== 200) {
+      throw 'pipelines HTTP ' + pResp.getResponseCode() + ' — ' + ghlErrText_(pResp);
+    }
+    const pipelines = JSON.parse(pResp.getContentText()).pipelines || [];
+    const pipeByKey = {};
+    pipelines.forEach(function (p) { pipeByKey[ghlNorm_(p.name)] = p; });
+
+    // ---- fetch all opportunities for the pipelines we need ----
+    const oppsByPipeline = {};
+    const neededPipes = {};
+    Object.keys(map).forEach(function (col) {
+      if (map[col] && map[col].pipeline) neededPipes[map[col].pipeline] = true;
+    });
+    Object.keys(neededPipes).forEach(function (pn) {
+      const p = pipeByKey[ghlNorm_(pn)];
+      if (!p) {
+        summary.problems.push('Momentum: pipeline "' + pn + '" was not found. Pipelines in the CRM: ' +
+          pipelines.map(function (x) { return x.name; }).join(', '));
+        return;
+      }
+      const stageIds = {};
+      (p.stages || []).forEach(function (s) { stageIds[ghlNorm_(s.name)] = s.id; });
+      const opps = [];
+      for (let page = 1; page <= 10; page++) {
+        const oResp = ghlGet_(m, '/opportunities/search', 'v3',
+          { locationId: locationId, pipelineId: p.id, status: 'all', limit: 100, page: page });
+        if (oResp.getResponseCode() !== 200) {
+          summary.problems.push('Momentum: opportunities for pipeline "' + p.name + '" failed — HTTP ' +
+            oResp.getResponseCode() + ' — ' + ghlErrText_(oResp));
+          break;
+        }
+        const list = JSON.parse(oResp.getContentText()).opportunities || [];
+        opps.push.apply(opps, list);
+        if (list.length < 100) break;
+        Utilities.sleep(400);
+      }
+      oppsByPipeline[pn] = { pipeline: p, stages: stageIds, opps: opps };
+    });
+
+    // ---- users: assignedTo id -> name (list w/ retry, then per-user) ----
+    const seenIds = {};
+    Object.keys(oppsByPipeline).forEach(function (pn) {
+      (oppsByPipeline[pn].opps || []).forEach(function (o) {
+        const uid = o.assignedTo || o.assigned_to || '';
+        if (uid) seenIds[uid] = true;
+      });
+    });
+    const usersRes = ghlGetUsers_(m, Object.keys(seenIds), locationId);
+    const users = usersRes.users;
+    if (usersRes.err) {
+      summary.problems.push('Momentum: could not read the team list from the CRM (' +
+        usersRes.err.substring(0, 120) + '). Attribution may be incomplete — check the skipped-owner list.');
+    }
+
+    // ---- apply the mapping ----
+    const monthStartIso = fromIso || null;
+    const counts = {};
+    let unattributed = 0, anyQuoteInfo = false, noQuoteSkipped = 0;
+  const unknownIds = {};
+    Object.keys(map).forEach(function (col) {
+      const cfg = map[col];
+      if (!cfg || !cfg.pipeline) return;
+      const entry = oppsByPipeline[cfg.pipeline];
+      if (!entry) return;
+      const stageId = cfg.stage ? (entry.stages[ghlNorm_(cfg.stage)] || null) : null;
+      if (cfg.stage && !stageId) {
+        summary.problems.push('Momentum: stage "' + cfg.stage + '" was not found in pipeline "' + cfg.pipeline +
+          '". Stages there: ' + (entry.pipeline.stages || []).map(function (s) { return s.name; }).join(', '));
+        return;
+      }
+      entry.opps.forEach(function (o) {
+        if (stageId && (o.pipelineStageId || o.pipeline_stage_id) !== stageId) return;
+        if (cfg.status && String(o.status || '').toLowerCase() !== String(cfg.status).toLowerCase()) return;
+        if ((cfg.window === 'month' || forceWindow) && monthStartIso && !ghlOppInMonth_(o, monthStartIso)) return;
+        const uid = o.assignedTo || o.assigned_to || '';
+        let agentName = agentByGhlId_(uid);
+        if (!agentName && users[uid]) {
+          for (const name in data) {
+            if (normalizeName_(name) === normalizeName_(users[uid])) { agentName = name; break; }
+          }
+        }
+        if (!agentName || !data[agentName]) {
+          unattributed++;
+          if (uid) unknownIds[uid] = (unknownIds[uid] || 0) + 1;
+          return;
+        }
+        if (!counts[agentName]) counts[agentName] = {};
+        const c = counts[agentName];
+        if (col === 'Premium Written') {
+          c[col] = (c[col] || 0) + (Number(o.monetaryValue || o.monetary_value) || 0);
+        } else if (col === 'Lead/Ins Quotes') {
+          // confirmed rule: only leads that HAVE carrier quotes on them
+          // count; each carrier found = one quote ("3/5" = 3 leads/5 quotes)
+          const q = ghlCountCarrierQuotes_(o, m.QUOTE_CARRIERS);
+          if (q > 0) {
+            if (!c[col]) c[col] = { leads: 0, quotes: 0 };
+            c[col].leads++;
+            c[col].quotes += q;
+            anyQuoteInfo = true;
+          } else {
+            noQuoteSkipped++;
+          }
+        } else {
+          c[col] = (c[col] || 0) + 1;
+        }
+      });
+    });
+
+    // ---- write into the doc data ----
+    let filled = 0;
+    Object.keys(counts).forEach(function (agentName) {
+      if (!data[agentName]) return;
+      Object.keys(counts[agentName]).forEach(function (col) {
+        const v = counts[agentName][col];
+        if (col === 'Lead/Ins Quotes') {
+          data[agentName].cols[col] = v.quotes > 0 ? (v.leads + '/' + v.quotes) : String(v.leads);
+        } else if (col === 'Premium Written') {
+          // policy sold but the CRM has no premium amount -> "Pending", not 0
+          const policies = (counts[agentName]['Policies Bound'] || 0);
+          data[agentName].cols[col] = (v === 0 && policies > 0)
+            ? 'Pending' : Math.round(v).toLocaleString('en-US');
+        } else {
+          data[agentName].cols[col] = String(v);
+        }
+        filled++;
+      });
+    });
+    summary.lines.push('Momentum (API): ' + filled + ' table cell(s) filled for ' +
+      Object.keys(counts).length + ' agent(s).');
+
+    // per-column totals — verify against the CRM's own reports every morning
+    const colTotals = {};
+    let pendCount = 0;
+    Object.keys(counts).forEach(function (an) {
+      Object.keys(counts[an]).forEach(function (cc) {
+        const v = counts[an][cc];
+        if (cc === 'Lead/Ins Quotes') {
+          if (!colTotals[cc]) colTotals[cc] = { leads: 0, quotes: 0 };
+          colTotals[cc].leads += v.leads;
+          colTotals[cc].quotes += v.quotes;
+        } else {
+          colTotals[cc] = (colTotals[cc] || 0) + v;
+          if (cc === 'Premium Written' && v === 0 && (counts[an]['Policies Bound'] || 0) > 0) pendCount++;
+        }
+      });
+    });
+    const totParts = Object.keys(colTotals).map(function (cc) {
+      if (cc === 'Lead/Ins Quotes') {
+        return cc + ': ' + colTotals[cc].leads + ' lead(s)/' + colTotals[cc].quotes + ' quote(s)';
+      }
+      if (cc === 'Premium Written') {
+        return cc + ': ' + Math.round(colTotals[cc]).toLocaleString('en-US') +
+          (pendCount ? ' (+' + pendCount + ' Pending)' : '');
+      }
+      return cc + ': ' + colTotals[cc];
+    });
+    summary.lines.push('Momentum totals: ' + (totParts.join(' | ') || 'nothing counted') + '.');
+    if (unattributed) {
+      const idList = Object.keys(unknownIds).map(function (id) {
+        return id + ' (' + unknownIds[id] + ' deal' + (unknownIds[id] > 1 ? 's' : '') +
+          (users[id] ? ' = ' + users[id] : '') + ')';
+      });
+      summary.problems.push('Momentum API: ' + unattributed + ' deal(s) skipped — owner not matched to an ' +
+        'agent: ' + (idList.join('; ') || 'no owner set') + '. If one is your agent, paste that ID into ' +
+        'Settings -> Agents -> their Momentum user ID box.');
+    }
+    if (noQuoteSkipped) {
+      summary.lines.push('Momentum: ' + noQuoteSkipped + ' Follow-Up lead(s) NOT counted in Lead/Ins Quotes ' +
+        '— no carrier quote (Progressive, Geico, etc.) found on them.');
+    }
+    if (!anyQuoteInfo) {
+      summary.lines.push('Momentum: carrier/quote details were not found on the opportunities (checked names + ' +
+        'custom fields). Run listMomentumStages (toolbox) and send the output so quote counting can be ' +
+        'wired to the exact field.');
+    }
+
+    // ---- cross-check: factoring deals WON this month (compare with the
+    //      First Load sheet and the CRM's "Factoring Won" report) -----------
+    try {
+      const fp = pipeByKey[ghlNorm_('Factoring Prospect')];
+      if (fp) {
+        const wResp = ghlGet_(m, '/opportunities/search', 'v3',
+          { locationId: locationId, pipelineId: fp.id, status: 'won', limit: 100, page: 1 });
+        if (wResp.getResponseCode() === 200) {
+          const wOpps = JSON.parse(wResp.getContentText()).opportunities || [];
+          const wonBy = {};
+          let wonMtd = 0;
+          wOpps.forEach(function (o) {
+            if (monthStartIso && !ghlOppInMonth_(o, monthStartIso)) return;
+            wonMtd++;
+            const nm = agentByGhlId_(o.assignedTo) || users[o.assignedTo] || '(unassigned)';
+            wonBy[nm] = (wonBy[nm] || 0) + 1;
+          });
+          const byStr = Object.keys(wonBy).map(function (k) { return k + ' ' + wonBy[k]; }).join(', ');
+          summary.lines.push('Momentum cross-check: ' + wonMtd + ' factoring deal(s) WON this month (' +
+            (byStr || 'none') + ') — compare with First Load Factored / the CRM Factoring Won report.');
+        }
+      }
+    } catch (eW) { /* cross-check only — never blocks the table */ }
+  } catch (e) {
+    summary.problems.push('Momentum API failed: ' + e);
+  }
+}
+
+// GET a Momentum/GoHighLevel endpoint. Version 'v3' for opportunities/
+// pipelines, '2021-07-28' for older endpoints (users, contacts).
+function ghlGet_(m, path, version, params) {
+  let url = m.API_BASE + path;
+  const keys = Object.keys(params || {});
+  if (keys.length) {
+    url += '?' + keys.map(function (k) {
+      return encodeURIComponent(k) + '=' + encodeURIComponent(params[k]);
+    }).join('&');
+  }
+  return UrlFetchApp.fetch(url, {
+    method: 'get', muteHttpExceptions: true,
+    headers: {
+      'Authorization': 'Bearer ' + m.API_TOKEN,
+      'Accept': 'application/json',
+      'Version': version || '2021-07-28'
+    }
+  });
+}
+
+function ghlErrText_(resp) {
+  return String(resp.getContentText()).substring(0, 200);
+}
+
+// Team users: id -> name. Tries the user list twice; if unavailable, falls
+// back to fetching each user by id. Returns {users, err}.
+function ghlGetUsers_(m, ids, locationId) {
+  const users = {};
+  let listErr = '';
+  const userParams = { limit: 100 };
+  if (locationId) userParams.locationId = locationId;   // the endpoint requires it
+  for (let attempt = 1; attempt <= 2; attempt++) {
+    try {
+      const uResp = ghlGet_(m, '/users/', '2021-07-28', userParams);
+      if (uResp.getResponseCode() === 200) {
+        (JSON.parse(uResp.getContentText()).users || []).forEach(function (u) {
+          users[u.id] = u.name || u.email || u.id;
+        });
+        return { users: users, err: '' };
+      }
+      listErr = 'HTTP ' + uResp.getResponseCode() + ' — ' + ghlErrText_(uResp);
+    } catch (e) { listErr = String(e); }
+    if (attempt === 1) Utilities.sleep(1500);
+  }
+  (ids || []).forEach(function (id) {
+    if (!id || users[id]) return;
+    try {
+      const r = ghlGet_(m, '/users/' + id, '2021-07-28', locationId ? { locationId: locationId } : {});
+      if (r.getResponseCode() === 200) {
+        const j = JSON.parse(r.getContentText());
+        const u = j.user || j;
+        users[id] = u.name || ((u.firstName || '') + ' ' + (u.lastName || '')).trim() || u.email || id;
+      }
+    } catch (e) { /* skip */ }
+    Utilities.sleep(300);
+  });
+  return { users: users, err: listErr };
+}
+
+// "Follow Up" == "follow-up" == "FollowUp" for pipeline/stage matching
+function ghlNorm_(s) {
+  return String(s || '').toLowerCase().replace(/[^a-z0-9]/g, '');
+}
+
+// Accepts a bare Location ID or a whole pasted web address containing
+// .../location/<id>/... and returns just the ID.
+function sanitizeLocationId_(v) {
+  const s = String(v || '').trim();
+  const m = s.match(/\/location\/([A-Za-z0-9_-]+)/);
+  return m ? m[1] : s;
+}
+
+// Scans parsed JSON for "locationId":"..." — auto-detects the sub-account
+// id off contacts or users records.
+function ghlFindLocationId_(obj) {
+  const m = JSON.stringify(obj || {}).match(/"locationId"\s*:\s*"([^"]+)"/);
+  return m ? m[1] : '';
+}
+
+// Finds the sub-account (location) id: from Settings if set, otherwise read
+// off any contact, then off any user (the token is sub-account level).
+function ghlResolveLocationId_(m) {
+  const fromSettings = sanitizeLocationId_(m.LOCATION_ID);
+  if (fromSettings) return fromSettings;
+  try {
+    const resp = ghlGet_(m, '/contacts/', '2021-07-28', { limit: 1 });
+    if (resp.getResponseCode() === 200) {
+      const found = ghlFindLocationId_(JSON.parse(resp.getContentText()));
+      if (found) return found;
+    }
+  } catch (e) { /* ignore */ }
+  try {
+    const uResp = ghlGet_(m, '/users/', '2021-07-28', { limit: 10 });
+    if (uResp.getResponseCode() === 200) {
+      const found = ghlFindLocationId_(JSON.parse(uResp.getContentText()));
+      if (found) return found;
+    }
+  } catch (e) { /* ignore */ }
+  return '';
+}
+
+// Did this opportunity mention any quoted carrier (Progressive, Geico, ...)?
+// Counts each carrier once per opportunity (checks name + custom fields).
+function ghlCountCarrierQuotes_(o, carriers) {
+  if (!carriers || !carriers.length || !o) return 0;
+  let text = String(o.name || '');
+  const collect = function (v) {
+    if (v === null || v === undefined) return;
+    if (typeof v === 'object') { for (const k in v) collect(v[k]); return; }
+    text += ' ' + String(v);
+  };
+  collect(o.customFields || o.custom_fields || []);
+  collect(o.relations || []);     // contact tags can carry carrier names
+  collect(o.contact || {});
+  let n = 0;
+  carriers.forEach(function (c) {
+    if (text.toLowerCase().indexOf(String(c).toLowerCase()) > -1) n++;
+  });
+  return n;
+}
+
+// Was this opportunity won/changed in the current month? (uses the first
+// date field the CRM provides: won -> stage-change -> updated -> created)
+function ghlOppInMonth_(o, monthStartIso) {
+  const fields = ['wonAt', 'won_at', 'lastStatusChangeAt', 'last_status_change_at',
+                  'lastStageChangeAt', 'last_stage_change_at',
+                  'updatedAt', 'updated_at', 'createdAt', 'created_at'];
+  for (let i = 0; i < fields.length; i++) {
+    const v = o[fields[i]];
+    if (v === undefined || v === null || v === '') continue;
+    if (typeof v === 'string') return v >= monthStartIso;
+    if (typeof v === 'number') {
+      const ms = v > 2000000000 ? v : v * 1000;
+      return ms >= new Date(monthStartIso).getTime();
+    }
+  }
+  return false;
+}
+
+function agentByGhlId_(ghlId) {
+  if (!ghlId) return null;
+  const CONFIG = getCfg_();
+  for (let i = 0; i < CONFIG.AGENTS.length; i++) {
+    if (CONFIG.AGENTS[i].ghlUserId === ghlId) return CONFIG.AGENTS[i].name;
+  }
+  return null;
+}
+
+// GET with pagination for GHL list endpoints.
+function usFederalHolidays_(year) {
+  const hol = [];
+  const fixed = function (m, d) { return new Date(year, m - 1, d); };
+  const nthDow = function (m, dow, n) {
+    const d = new Date(year, m - 1, 1);
+    let count = 0;
+    while (true) {
+      if (d.getDay() === dow) {
+        count++;
+        if (count === n) return new Date(year, m - 1, d.getDate());
+      }
+      d.setDate(d.getDate() + 1);
+    }
+  };
+  const lastDow = function (m, dow) {
+    const d = new Date(year, m, 0);
+    while (d.getDay() !== dow) d.setDate(d.getDate() - 1);
+    return new Date(year, m - 1, d.getDate());
+  };
+  hol.push(fixed(1, 1));             // New Year's Day
+  hol.push(nthDow(1, 1, 3));         // MLK Day — 3rd Monday of January
+  hol.push(nthDow(2, 1, 3));         // Presidents' Day — 3rd Monday of February
+  hol.push(lastDow(5, 1));           // Memorial Day — last Monday of May
+  hol.push(fixed(6, 19));            // Juneteenth
+  hol.push(fixed(7, 4));             // Independence Day
+  hol.push(nthDow(9, 1, 1));         // Labor Day — 1st Monday of September
+  hol.push(nthDow(10, 1, 2));        // Columbus Day — 2nd Monday of October
+  hol.push(fixed(11, 11));           // Veterans Day
+  hol.push(nthDow(11, 4, 4));        // Thanksgiving — 4th Thursday of November
+  hol.push(fixed(12, 25));           // Christmas Day
+  const set = {};
+  hol.forEach(function (d) {
+    set[ymdKey_(d)] = true;
+    const dow = d.getDay();
+    if (dow === 6) { const o = new Date(d.getTime() - 86400000); set[ymdKey_(o)] = true; } // Sat -> Fri
+    if (dow === 0) { const o = new Date(d.getTime() + 86400000); set[ymdKey_(o)] = true; } // Sun -> Mon
+  });
+  return set;
+}
+
+function ymdKey_(d) {
+  return d.getFullYear() + '-' +
+    ('0' + (d.getMonth() + 1)).slice(-2) + '-' +
+    ('0' + d.getDate()).slice(-2);
+}
+
+function isWorkingDay_(d, holidaySet) {
+  const dow = d.getDay();
+  if (dow === 0 || dow === 6) return false;     // Sunday / Saturday
+  return !holidaySet[ymdKey_(d)];
+}
+
+// Counts working days from fromDate through toDate (inclusive), Eastern dates.
+function countWorkingDays_(fromDate, toDate) {
+  if (!fromDate || !toDate) return 0;
+  const holidaySet = usFederalHolidays_(fromDate.getFullYear());
+  let count = 0;
+  const d = new Date(fromDate.getFullYear(), fromDate.getMonth(), fromDate.getDate());
+  const end = new Date(toDate.getFullYear(), toDate.getMonth(), toDate.getDate());
+  let safety = 0;
+  while (d.getTime() <= end.getTime() && safety < 400) {
+    if (isWorkingDay_(d, holidaySet)) count++;
+    d.setDate(d.getDate() + 1);
+    safety++;
+  }
+  return count;
+}
+
+// 2141.87 -> "2141.87", 3076 -> "3076", 1668.8 -> "1668.8"
+function trimNumber_(n) {
+  return String(Math.round(n * 100) / 100);
+}
+
+/*===============================================================================
+  9) THE TABLE — locate it, then fill each agent row
+===============================================================================*/
+
+function fillTable_(doc, data, now, summary) {
+  const CONFIG = getCfg_();
+  const tables = doc.getBody().getTables();
+
+  let table = null;
+  for (let i = 0; i < tables.length; i++) {
+    let headerText = '';
+    const row0 = tables[i].getRow(0);
+    for (let c = 0; c < row0.getNumCells(); c++) headerText += row0.getCell(c).getText() + ' ';
+    if (/agent/i.test(headerText) && /total/i.test(headerText)) { table = tables[i]; break; }
+  }
+  if (!table) {
+    summary.problems.push('Could not find the agent stats table (header row must contain "Agent" and "Total").');
+    return;
+  }
+
+  // ---- Points possible (same for every agent) — 700 x working days MTD ----
+  let pointsPossible = null;
+  if (CONFIG.POINTS && CONFIG.POINTS.AUTO) {
+    const y = Number(Utilities.formatDate(now, TZ, 'yyyy'));
+    const m = Number(Utilities.formatDate(now, TZ, 'M'));
+    const day = Number(Utilities.formatDate(now, TZ, 'd'));
+    const monthStart = new Date(y, m - 1, 1);
+    const lastDay = new Date(y, m, 0);
+    const through = new Date(y, m - 1, CONFIG.POINTS.INCLUDE_MEETING_DAY ? day : day - 1);
+    const wdElapsed = countWorkingDays_(monthStart, through);
+    const wdMonth = countWorkingDays_(monthStart, lastDay);
+    pointsPossible = wdElapsed * CONFIG.POINTS.DAILY_TARGET;
+    summary.lines.push('Points: ' + pointsPossible + ' possible month-to-date (' +
+      wdElapsed + ' working days x ' + CONFIG.POINTS.DAILY_TARGET +
+      '). Monthly target: ' + (wdMonth * CONFIG.POINTS.DAILY_TARGET) +
+      ' (' + wdMonth + ' working days).');
+  }
+
+  // map column headers -> our field keys (fuzzy, order-safe)
+  const col = {};
+  const headerRow = table.getRow(0);
+  for (let c = 0; c < headerRow.getNumCells(); c++) {
+    const h = normalizeName_(headerRow.getCell(c).getText());
+    if (/^agent/.test(h)) col.agent = c;
+    else if (h.indexOf('outbound') > -1 && h.indexOf('total') > -1) col.total = c;
+    else if (/handle|talk|duration/.test(h)) col.handle = c;
+    else if (h.indexOf('points earned') > -1) col.pointsEarned = c;
+    else if (h.indexOf('points possible') > -1) col.pointsPossible = c;
+    else if (h.indexOf('achieved') > -1) col.pct = c;
+    else if (h.indexOf('social') > -1) col.social = c;
+    else if (h.indexOf('term sheet') > -1) col.termSheets = c;
+    else if (h.indexOf('first load') > -1) col.firstLoad = c;
+    else if (h.indexOf('lead') > -1) col.leadIns = c;
+    else if (h.indexOf('premium finance') > -1) col.premFin = c;
+    else if (h.indexOf('policies') > -1) col.policies = c;
+    else if (h.indexOf('premium written') > -1) col.premWritten = c;
+  }
+
+  let rowsUpdated = 0;
+  const rowsSkipped = [];
+  const seenInTable = {};
+  for (let r = 1; r < table.getNumRows(); r++) {
+    const agentCell = table.getCell(r, col.agent === undefined ? 0 : col.agent);
+    const agentName = agentCell.getText().trim();
+    if (!agentName) continue;
+    if (normalizeName_(agentName).indexOf('total') === 0) continue;   // skip Total row
+
+    let d = null;
+    for (const name in data) {
+      if (normalizeName_(name) === normalizeName_(agentName)) { d = data[name]; seenInTable[name] = true; break; }
+    }
+    if (!d) { rowsSkipped.push(agentName); continue; }
+    rowsUpdated++;
+
+    // --- calls + handle time (RingCentral) ----------------------------------
+    if (d.outbound !== null) {
+      const total = (d.outbound || 0) + (d.inbound || 0);
+      setCell_(table, r, col.total,
+        total === 0 ? '0' : total + ' = ' + (d.outbound || 0) + ' + ' + (d.inbound || 0));
+      setCell_(table, r, col.handle, secondsToHMS_(d.handleSec || 0));
+      if (d.socialMedia !== null) setCell_(table, r, col.social, String(d.socialMedia));
+    }
+
+    // --- First Load Factored (Google Sheet) -----------------------------------
+    if (d.firstLoad !== null && d.firstLoad !== undefined) {
+      setCell_(table, r, col.firstLoad, String(d.firstLoad));
+    }
+
+    // --- Momentum columns (API or Sheet) --------------------------------------
+    SHEET_FIELD_MATCHERS.forEach(function (fm) {
+      const key = FIELD_TO_COLKEY[fm.field];
+      if (fm.field === 'Social Media Line Answered' && d.socialMedia !== null) return; // RC wins
+      if (d.cols[fm.field] !== undefined) setCell_(table, r, col[key], String(d.cols[fm.field]));
+    });
+
+    // --- Points (auto from RingCentral):                                     
+    //     earned = calls x points-per-call + talk minutes x points-per-minute
+    if (pointsPossible !== null && d.outbound !== null) {
+      const earned = (d.outbound || 0) * CONFIG.POINTS.PER_OUTBOUND_CALL +
+                     ((d.handleSec || 0) / 60) * CONFIG.POINTS.PER_TALK_MINUTE;
+      setCell_(table, r, col.pointsEarned, trimNumber_(earned));
+      setCell_(table, r, col.pointsPossible, String(pointsPossible));
+    }
+
+    // --- % Achieved — recomputed whenever both points cells hold numbers ------
+    if (col.pct !== undefined && col.pointsEarned !== undefined && col.pointsPossible !== undefined) {
+      const pe = parseNumber_(table.getCell(r, col.pointsEarned).getText());
+      const pp = parseNumber_(table.getCell(r, col.pointsPossible).getText());
+      if (pe !== null && pp !== null && pp > 0) {
+        setCell_(table, r, col.pct, (100 * pe / pp).toFixed(2) + '%');
+      }
+    }
+  }
+
+  const missingRows = Object.keys(data).filter(function (n) { return !seenInTable[n]; });
+  if (missingRows.length) {
+    summary.problems.push('In Settings but NO ROW in the doc table (add a row for them in the latest doc, '
+      + 'e.g. copy one from an older doc): ' + missingRows.join(', '));
+  }
+
+  // ---- Total row at the bottom: auto-sum everything we know -------------
+  for (let r = 1; r < table.getNumRows(); r++) {
+    const label = normalizeName_(table.getCell(r, col.agent === undefined ? 0 : col.agent).getText());
+    if (!label || label.indexOf('total') !== 0) continue;
+
+    // --- calls / handle / points come from the fetched data ---------------
+    let sumCalls = 0, sumHandle = 0, sumEarned = 0;
+    let anyCallsData = false;
+    for (const name in data) {
+      const d = data[name];
+      if (d.outbound !== null && d.outbound !== undefined) {
+        sumCalls += (d.outbound || 0) + (d.inbound || 0);
+        sumHandle += (d.handleSec || 0);
+        sumEarned += (d.outbound || 0) * CONFIG.POINTS.PER_OUTBOUND_CALL +
+                     ((d.handleSec || 0) / 60) * CONFIG.POINTS.PER_TALK_MINUTE;
+        anyCallsData = true;
+      }
+    }
+    if (anyCallsData) {
+      if (col.total !== undefined) setCell_(table, r, col.total, String(sumCalls));
+      if (col.handle !== undefined) setCell_(table, r, col.handle, secondsToHMS_(sumHandle));
+      if (col.pointsEarned !== undefined) setCell_(table, r, col.pointsEarned, trimNumber_(sumEarned));
+      if (pointsPossible !== null && col.pointsPossible !== undefined) {
+        setCell_(table, r, col.pointsPossible, String(pointsPossible));
+      }
+      if (pointsPossible && col.pct !== undefined) {
+        setCell_(table, r, col.pct, (100 * sumEarned / pointsPossible).toFixed(2) + '%');
+      }
+    }
+
+    // --- every other column is totaled from the CELLS themselves ----------
+    // (exactly what the doc shows: plain numbers, comma numbers like
+    // "21,897", "leads/quotes" cells; "Pending" is skipped)
+    const STAT_COLS = [
+      ['social', ''], ['termSheets', ''], ['firstLoad', ''],
+      ['leadIns', 'lq'], ['premFin', ''], ['policies', ''], ['premWritten', 'money']
+    ];
+    const cellTotals = {};
+    const lqTotal = { leads: 0, quotes: 0, seen: false };
+    for (let rr = 1; rr < table.getNumRows(); rr++) {
+      const lbl = normalizeName_(table.getCell(rr, col.agent === undefined ? 0 : col.agent).getText());
+      if (lbl && lbl.indexOf('total') === 0) continue;      // never sum the total row itself
+      STAT_COLS.forEach(function (sc) {
+        const ci = col[sc[0]];
+        if (ci === undefined || ci === null) return;
+        const txt = String(table.getCell(rr, ci).getText() || '').trim();
+        if (txt === '') return;
+        const lq = txt.match(/^(\d+)\s*\/\s*(\d+)$/);
+        if (lq) {
+          if (sc[1] === 'lq') {
+            lqTotal.leads += Number(lq[1]);
+            lqTotal.quotes += Number(lq[2]);
+            lqTotal.seen = true;
+          }
+          return;
+        }
+        const n = Number(txt.replace(/[$,\s]/g, ''));
+        if (!isNaN(n)) cellTotals[sc[0]] = (cellTotals[sc[0]] || 0) + n;
+      });
+    }
+    STAT_COLS.forEach(function (sc) {
+      const ci = col[sc[0]];
+      if (ci === undefined || ci === null) return;
+      if (sc[1] === 'lq') {
+        if (lqTotal.seen) setCell_(table, r, ci, lqTotal.leads + '/' + lqTotal.quotes);
+      } else if (cellTotals[sc[0]] !== undefined) {
+        setCell_(table, r, ci, sc[1] === 'money'
+          ? Math.round(cellTotals[sc[0]]).toLocaleString('en-US')
+          : String(cellTotals[sc[0]]));
+      }
+    });
+    summary.lines.push('Table: Total row auto-summed.');
+    break;
+  }
+
+  summary.lines.push('Table: ' + rowsUpdated + ' agent row(s) processed.');
+  if (rowsSkipped.length) {
+    summary.problems.push('Agents in the table but NOT in Settings (left untouched): ' + rowsSkipped.join(', '));
+  }
+}
+
+/*===============================================================================
+  10) SMALL UTILITIES
+===============================================================================*/
+
+function setCell_(table, r, c, value) {
+  if (c === undefined || c === null || c < 0) return;
+  const cell = table.getCell(r, c);
+  const text = String(value);
+  try {
+    cell.setText(text);
+  } catch (e) {                                   // extremely defensive fallback
+    cell.editAsText().replaceText('^[\\s\\S]*$', text);
+  }
+}
+
+function secondsToHMS_(total) {
+  if (!total || total <= 0) return '0';
+  const h = Math.floor(total / 3600);
+  const m = Math.floor((total % 3600) / 60);
+  const s = total % 60;
+  const p = function (n) { return (n < 10 ? '0' : '') + n; };
+  return h + ':' + p(m) + ':' + p(s);
+}
+
+function parseNumber_(s) {
+  const m = String(s).replace(/[,$%\s]/g, '');
+  if (!m || isNaN(Number(m))) return null;
+  return Number(m);
+}
+
+function normalizeName_(s) {
+  return String(s).toLowerCase().replace(/\s+/g, ' ').trim();
+}
+
+function colLetterToIndex_(letter) {
+  const l = String(letter).trim().toUpperCase();
+  let idx = 0;
+  for (let i = 0; i < l.length; i++) idx = idx * 26 + (l.charCodeAt(i) - 64);
+  return idx - 1;
+}
+
+// 1st of the current month, 00:00 Eastern, as a UTC ISO timestamp.
+/*===============================================================================
+  BONUS CONTEST (doc page 2) — custom window, custom programs, live results.
+===============================================================================*/
+
+/* Second data pass over the CONTEST window (start -> min(end, today)): the
+   SAME collectors as page 1 (RingCentral, First Load sheet, Momentum) into an
+   isolated data object, plus manual review counters from Settings. Page 1 is
+   never touched. Returns null when the contest is not configured. */
+function collectContestData_(now, summary) {
+  const CONFIG = getCfg_();
+  const B = CONFIG.BONUS || {};
+  const programs = (B.PROGRAMS || []).filter(function (p) { return p && p.name && p.type; });
+  if (!programs.length) return null;
+  if (!B.START) {
+    summary.problems.push('Bonus: no contest start date in Settings — bonus table left untouched.');
+    return null;
+  }
+  const todayYmd = Utilities.formatDate(now, TZ, 'yyyy-MM-dd');
+  const startYmd = String(B.START);
+  if (startYmd > todayYmd) {
+    summary.problems.push('Bonus: contest start ' + startYmd + ' is in the future — table left untouched.');
+    return null;
+  }
+  let endYmd = String(B.END || todayYmd);
+  if (endYmd > todayYmd) endYmd = todayYmd;          // never count the future
+
+  const data = {};
+  CONFIG.AGENTS.forEach(function (a) {
+    data[a.name] = { outbound: null, inbound: null, handleSec: null,
+                     socialMedia: null, firstLoad: null, cols: {} };
+  });
+  const range = etDayRangeToUtcIso_(startYmd, endYmd);
+  const cSum = { lines: [], problems: [] };           // contest-pass notes (quiet)
+
+  if (CONFIG.RINGCENTRAL.ENABLED) {
+    try { fetchRingCentral_(data, cSum, range.fromIso, null); }
+    catch (e) { summary.problems.push('Bonus (RingCentral): ' + e); }
+  }
+  if (CONFIG.FIRST_LOAD_SHEET.ENABLED) {
+    try { fetchFirstLoadSheet_(data, cSum, startYmd, endYmd); }
+    catch (e) { summary.problems.push('Bonus (First Load): ' + e); }
+  }
+  if (CONFIG.MOMENTUM.MODE === 'api') {
+    try { fetchMomentumApi_(range.fromIso, range.toIso, data, cSum, true); }
+    catch (e) { summary.problems.push('Bonus (Momentum): ' + e); }
+  }
+  (cSum.problems || []).forEach(function (p) { summary.problems.push('Bonus: ' + p); });
+
+  // closed-sale deals for double incentive + factoring won
+  const need = {};
+  programs.forEach(function (p) { need[p.type] = true; });
+  data.__doubleIncentive = {};
+  data.__factoringWon = {};
+  if (CONFIG.MOMENTUM.MODE === 'api' && (need.doubleIncentive || need.factoringWon)) {
+    const map = CONFIG.MOMENTUM.PIPELINE_MAP || {};
+    const polCfg = map['Policies Bound'] || {};
+    if (need.doubleIncentive) {
+      try {
+        const deals = ghlClosedDealsInWindow_(polCfg.pipeline || 'Insurance Quote Needed',
+          polCfg.stage || 'Closed sale', range.fromIso);
+        const statesFound = {}; let noState = 0;
+        deals.forEach(function (d) {
+          if (d.state) statesFound[d.state] = true; else noState++;
+          if ((d.state === 'TX' || d.state === 'KY' || d.state === 'TN') && d.agent) {
+            data.__doubleIncentive[d.agent] = (data.__doubleIncentive[d.agent] || 0) + 1;
+          }
+        });
+        summary.lines.push('Bonus double incentive: ' + deals.length +
+          ' bound insurance deal(s) in the contest window; states seen: ' +
+          (Object.keys(statesFound).join(', ') || 'none') +
+          (noState ? '; ' + noState + ' without a readable state' : '') + '.');
+      } catch (e) { summary.problems.push('Bonus (Double Incentive): ' + e); }
+    }
+    if (need.factoringWon) {
+      try {
+        const tsCfg = map['Term Sheets'] || {};
+        const fac = ghlClosedDealsInWindow_(tsCfg.pipeline || 'Factoring Prospect',
+          'Closed sale', range.fromIso);
+        fac.forEach(function (d) {
+          if (d.agent) data.__factoringWon[d.agent] = (data.__factoringWon[d.agent] || 0) + 1;
+        });
+      } catch (e) { summary.problems.push('Bonus (Factoring Won): ' + e); }
+    }
+  }
+
+  data.__reviews = {
+    google: (B.REVIEWS && B.REVIEWS.google) || {},
+    trustpilot: (B.REVIEWS && B.REVIEWS.trustpilot) || {},
+    bbbfb: (B.REVIEWS && B.REVIEWS.bbbfb) || {}
+  };
+  data.__programList = programs;
+  data.__window = { start: startYmd, end: endYmd };
+  data.__agents = CONFIG.AGENTS.map(function (a) { return a.name; });
+
+  fetchReviewTotals_(B, summary);                    // optional cross-check
+  return data;
+}
+
+/* Lists one pipeline's WON deals whose stage is stageName and whose latest
+   change is on/after fromIso. Each item: { agent, name, state } — the state
+   comes from the deal's embedded contact (address / custom fields). */
+function ghlClosedDealsInWindow_(pipelineName, stageName, fromIso) {
+  const CONFIG = getCfg_();
+  const m = CONFIG.MOMENTUM;
+  if (!m.API_TOKEN) throw 'Momentum API token missing';
+  const locationId = ghlResolveLocationId_(m);
+  if (!locationId) throw 'Location ID missing';
+  const pResp = ghlGet_(m, '/opportunities/pipelines', 'v3', { locationId: locationId });
+  if (pResp.getResponseCode() !== 200) throw 'pipelines HTTP ' + pResp.getResponseCode();
+  const pipelines = JSON.parse(pResp.getContentText()).pipelines || [];
+  let pipe = null;
+  pipelines.forEach(function (p) { if (ghlNorm_(p.name) === ghlNorm_(pipelineName)) pipe = p; });
+  if (!pipe) throw 'pipeline "' + pipelineName + '" not found';
+  let stageId = null;
+  (pipe.stages || []).forEach(function (s) { if (ghlNorm_(s.name) === ghlNorm_(stageName)) stageId = s.id; });
+  if (!stageId) throw 'stage "' + stageName + '" not found in ' + pipelineName;
+  const opps = [];
+  for (let page = 1; page <= 10; page++) {
+    const oResp = ghlGet_(m, '/opportunities/search', 'v3',
+      { locationId: locationId, pipelineId: pipe.id, status: 'all', limit: 100, page: page });
+    if (oResp.getResponseCode() !== 200) throw 'opportunities HTTP ' + oResp.getResponseCode();
+    const list = JSON.parse(oResp.getContentText()).opportunities || [];
+    opps.push.apply(opps, list);
+    if (list.length < 100) break;
+    Utilities.sleep(400);
+  }
+  const seenIds = {};
+  opps.forEach(function (o) { const uid = o.assignedTo || o.assigned_to || ''; if (uid) seenIds[uid] = true; });
+  const users = (ghlGetUsers_(m, Object.keys(seenIds), locationId).users) || {};
+  const agentFromUid_ = function (uid) {
+    let agent = agentByGhlId_(uid);
+    if (!agent && users[uid]) {
+      const un = normalizeName_(String(users[uid]));
+      for (let i = 0; i < CONFIG.AGENTS.length; i++) {
+        if (normalizeName_(CONFIG.AGENTS[i].name) === un) return CONFIG.AGENTS[i].name;
+      }
+    }
+    return agent;
+  };
+  const out = [];
+  opps.forEach(function (o) {
+    if ((o.pipelineStageId || o.pipeline_stage_id) !== stageId) return;
+    if (String(o.status || '').toLowerCase() !== 'won') return;
+    if (!ghlOppInMonth_(o, fromIso)) return;
+    out.push({
+      agent: agentFromUid_(o.assignedTo || o.assigned_to || '') || '',
+      name: String(o.name || ''),
+      state: ghlDealState_(o)
+    });
+  });
+  return out;
+}
+
+/* Best-effort US state (2 letters) from a GHL opportunity + its embedded
+   contact: contact.state, contact.addresses[], or any custom field whose
+   name/key mentions "state". Returns '' when nothing readable is found. */
+function ghlDealState_(o) {
+  const c = (o && o.contact) || {};
+  const tryVal = function (v) {
+    if (v === null || v === undefined || v === '') return '';
+    const s = String(v).toUpperCase().trim();
+    if (/^[A-Z]{2}$/.test(s) && s !== 'NA') return s;
+    const full = { TEXAS: 'TX', KENTUCKY: 'KY', TENNESSEE: 'TN' };
+    if (full[s]) return full[s];
+    const m2 = s.match(/\b(TX|KY|TN)\b/);
+    return m2 ? m2[1] : '';
+  };
+  if (c.state) { const v = tryVal(c.state); if (v) return v; }
+  const addrs = c.addresses || c.address || [];
+  if (Array.isArray(addrs)) {
+    for (let i = 0; i < addrs.length; i++) {
+      const v = tryVal((addrs[i] || {}).state || (addrs[i] || {}).region);
+      if (v) return v;
+    }
+  }
+  const cf = [].concat(c.customFields || [], o.customFields || []);
+  for (let i = 0; i < cf.length; i++) {
+    const f = cf[i] || {};
+    const label = String(f.name || f.key || f.field || '');
+    if (/state/i.test(label)) { const v = tryVal(f.value); if (v) return v; }
+  }
+  return '';
+}
+
+/* One program's per-agent value over the contest window. null = no data. */
+function contestMetricValues_(contest, type) {
+  const names = contest.__agents || [];
+  const vals = {};
+  const colNum = function (a, col) {
+    const v = (contest[a] && contest[a].cols) ? contest[a].cols[col] : null;
+    if (v === null || v === undefined || v === '') return null;
+    return parseNumber_(v);
+  };
+  names.forEach(function (a) {
+    const d = contest[a] || {};
+    let v = null;
+    if (type === 'outbound')       v = (d.outbound === null || d.outbound === undefined) ? null : Number(d.outbound);
+    else if (type === 'handleTime') v = (d.handleSec === null || d.handleSec === undefined) ? null : Number(d.handleSec);
+    else if (type === 'termSheets') v = colNum(a, 'Term Sheets');
+    else if (type === 'firstLoad')  v = (d.firstLoad === null || d.firstLoad === undefined) ? null : Number(d.firstLoad);
+    else if (type === 'leadIns') {
+      const raw = d.cols ? d.cols['Lead/Ins Quotes'] : null;
+      v = (raw === null || raw === undefined || raw === '') ? null
+        : parseNumber_(String(raw).indexOf('/') > -1 ? String(raw).split('/')[1] : raw);
+    }
+    else if (type === 'policies')        v = colNum(a, 'Policies Bound');
+    else if (type === 'premium')         v = colNum(a, 'Premium Written');
+    else if (type === 'doubleIncentive') v = (contest.__doubleIncentive || {})[a] || 0;
+    else if (type === 'factoringWon')    v = (contest.__factoringWon || {})[a] || 0;
+    else if (type === 'reviewsGoogle')     v = Number(((contest.__reviews || {}).google || {})[a]) || 0;
+    else if (type === 'reviewsTrustpilot') v = Number(((contest.__reviews || {}).trustpilot || {})[a]) || 0;
+    else if (type === 'reviewsBbbFb')      v = Number(((contest.__reviews || {}).bbbfb || {})[a]) || 0;
+    if (v !== null && (isNaN(v) || v < 0)) v = null;
+    vals[a] = v;
+  });
+  return vals;
+}
+
+/* Fills the page-2 bonus table: Amount + Current Leader(s) per program row.
+   Rows whose category is not in Settings stay untouched, and a metric with
+   NO data at all (source off) leaves its row alone too. */
+function fillBonusTable_(doc, contest, summary) {
+  const tables = doc.getBody().getTables();
+  let table = null;
+  for (let i = 0; i < tables.length; i++) {
+    const row0 = tables[i].getRow(0);
+    let h = '';
+    for (let c = 0; c < row0.getNumCells(); c++) h += row0.getCell(c).getText() + ' ';
+    if (/bonus\s*category/i.test(h)) { table = tables[i]; break; }
+  }
+  if (!table) {
+    summary.problems.push('Bonus: page-2 bonus table not found (its header row must say "Bonus Category").');
+    return;
+  }
+  const normKey_ = function (s) { return String(s || '').toLowerCase().replace(/[^a-z0-9]/g, ''); };
+  const programs = contest.__programList || [];
+  let filled = 0;
+  const untouched = [];
+  for (let r = 1; r < table.getNumRows(); r++) {
+    const catCell = table.getCell(r, 0).getText();
+    const nCat = normKey_(catCell);
+    if (!nCat) continue;
+    let prog = null;
+    for (let i = 0; i < programs.length; i++) {
+      const nP = normKey_(programs[i].name);
+      if (nCat === nP || nCat.indexOf(nP) === 0 || nP.indexOf(nCat) === 0) { prog = programs[i]; break; }
+    }
+    if (!prog) { untouched.push(String(catCell).trim().substring(0, 40)); continue; }
+    const vals = contestMetricValues_(contest, prog.type);
+    const hasData = Object.keys(vals).some(function (a) { return vals[a] !== null && vals[a] !== undefined; });
+    if (!hasData) continue;                       // source off — leave the row alone
+    const ranked = Object.keys(vals)
+      .filter(function (a) { return vals[a] !== null && vals[a] !== undefined && vals[a] > 0; })
+      .sort(function (x, y) { return vals[y] - vals[x]; });
+    const fmtVal = function (v) {
+      if (prog.type === 'handleTime') return secondsToHMS_(v);
+      if (prog.type === 'premium') return v >= 1000 ? '$' + (Math.round(v / 100) / 10) + 'K' : '$' + Math.round(v);
+      return Math.round(v).toLocaleString('en-US');
+    };
+    const leaders = ranked.length
+      ? ranked.map(function (a) { return a + ' (' + fmtVal(vals[a]) + ')'; }).join(', ')
+      : '(0)';
+    const nCells = table.getRow(r).getNumCells();
+    if (prog.amount && nCells > 1) setCell_(table, r, 1, prog.amount);
+    if (nCells > 2) setCell_(table, r, 2, leaders.substring(0, 480));
+    filled++;
+  }
+  summary.lines.push('Bonus contest ' + contest.__window.start + ' to ' + contest.__window.end +
+    ': ' + filled + ' row(s) updated on page 2.');
+  if (untouched.length) {
+    summary.lines.push('Bonus rows left untouched (not in Settings): ' + untouched.join(' | ').substring(0, 300));
+  }
+}
+
+/* Optional morning-email cross-check: whole-business review totals. Only
+   runs when the API keys are set (Settings -> Bonus contest). */
+function fetchReviewTotals_(B, summary) {
+  const name = String(B.BUSINESS_NAME || '').trim();
+  const parts = [];
+  if (B.TRUSTPILOT_API_KEY && name) {
+    try {
+      const url = 'https://api.trustpilot.com/v1/business-units/find?name=' + encodeURIComponent(name);
+      const resp = UrlFetchApp.fetch(url, { method: 'get', muteHttpExceptions: true,
+        headers: { apikey: B.TRUSTPILOT_API_KEY } });
+      if (resp.getResponseCode() === 200) {
+        const j = JSON.parse(resp.getContentText());
+        parts.push('Trustpilot ' + (j.numberOfReviews || 0) + ' reviews' +
+          (j.trustpilotRating && j.trustpilotRating.trustScore
+            ? ' (' + j.trustpilotRating.trustScore + '\u2605)' : ''));
+      } else {
+        summary.problems.push('Bonus: Trustpilot lookup HTTP ' + resp.getResponseCode() +
+          ' — ' + resp.getContentText().substring(0, 120));
+      }
+    } catch (e) { summary.problems.push('Bonus: Trustpilot lookup failed (' + e + ').'); }
+  }
+  if (B.GOOGLE_API_KEY && name) {
+    try {
+      const fUrl = 'https://maps.googleapis.com/maps/api/place/findplacefromtext/json?input=' +
+        encodeURIComponent(name) + '&inputtype=textquery&key=' + encodeURIComponent(B.GOOGLE_API_KEY);
+      const fResp = UrlFetchApp.fetch(fUrl, { method: 'get', muteHttpExceptions: true });
+      const fJ = JSON.parse(fResp.getContentText());
+      const pid = fJ && fJ.candidates && fJ.candidates[0] && fJ.candidates[0].place_id;
+      if (fJ && fJ.status === 'OK' && pid) {
+        const dUrl = 'https://maps.googleapis.com/maps/api/place/details/json?place_id=' +
+          encodeURIComponent(pid) + '&fields=name,rating,user_ratings_total&key=' +
+          encodeURIComponent(B.GOOGLE_API_KEY);
+        const dResp = UrlFetchApp.fetch(dUrl, { method: 'get', muteHttpExceptions: true });
+        const r = (JSON.parse(dResp.getContentText()).result) || {};
+        parts.push('Google ' + (r.user_ratings_total || 0) + ' reviews' +
+          (r.rating ? ' (' + r.rating + '\u2605)' : ''));
+      } else {
+        summary.problems.push('Bonus: Google review lookup — ' + (fJ && fJ.status) +
+          ' (check the API key / business name).');
+      }
+    } catch (e) { summary.problems.push('Bonus: Google review lookup failed (' + e + ').'); }
+  }
+  if (parts.length) summary.lines.push('Review totals (whole business): ' + parts.join(' | ') + '.');
+}
+
+function monthStartUtcIso_(now) {
+  const y = Number(Utilities.formatDate(now, TZ, 'yyyy'));
+  const m = Number(Utilities.formatDate(now, TZ, 'M'));
+  const monthStart = new Date(y, m - 1, 1, 0, 0, 0);
+  return Utilities.formatDate(monthStart, 'UTC', "yyyy-MM-dd'T'HH:mm:ss'Z'");
+}
+
+// 'yyyy-MM-dd' (Eastern calendar days) -> UTC ISO range covering those days.
+// Requires the script timezone to be Eastern (guide step 3).
+function etDayRangeToUtcIso_(fromYmd, toYmd) {
+  const f = String(fromYmd).split('-').map(Number);
+  const t = String(toYmd).split('-').map(Number);
+  const start = new Date(f[0], f[1] - 1, f[2], 0, 0, 0);
+  const end = new Date(t[0], t[1] - 1, t[2], 23, 59, 59);
+  return {
+    fromIso: Utilities.formatDate(start, 'UTC', "yyyy-MM-dd'T'HH:mm:ss'Z'"),
+    toIso: Utilities.formatDate(end, 'UTC', "yyyy-MM-dd'T'HH:mm:ss'Z'")
+  };
+}
+
+/*===============================================================================
+  11) EMAIL REPORT
+===============================================================================*/
+
+function sendReport_(ok, docName, link, summary) {
+  const CONFIG = getCfg_();
+  const email = CONFIG.NOTIFY_EMAIL;
+  if (!email) return;
+  const subject = ok
+    ? '[QP Meetings] Ready: ' + docName
+    : '[QP Meetings] AUTOMATION FAILED — action needed';
+  let body = summary.lines.join('\n');
+  if (summary.problems.length) body += '\n\nPROBLEMS / NEEDS ATTENTION:\n - ' + summary.problems.join('\n - ');
+  if (link) body += '\n\nOpen the doc: ' + link;
+  body += '\n\n— QP meeting automation (Google Apps Script)';
+  try {
+    MailApp.sendEmail(email, subject, body);
+  } catch (e) {
+    console.log('Could not send email: ' + e);
+  }
+}
+
+/*===============================================================================
+  DASHBOARD SERVER — serves Dashboard.html and the API the dashboard calls
+  (google.script.run). This section is part of Code.gs, same file as the engine.
+  Deploy as a Web app: Execute as "Me"  |  Who has access: "Only myself".
+===============================================================================*/
+
+/* ============================== WEB APP ============================== */
+
+function doGet() {
+  return HtmlService.createHtmlOutputFromFile('Dashboard')
+    .setTitle('QP Agent Dashboard')
+    .addMetaTag('viewport', 'width=device-width, initial-scale=1')
+    .setXFrameOptionsMode(HtmlService.XFrameOptionsMode.ALLOWALL);
+}
+
+/* ============================== SETTINGS ============================== */
+
+const SECRET_MASK = '__SET__';
+
+// Everything except secrets, which are masked ('__SET__' means "saved, hidden").
+function apiGetSettings() {
+  const cfg = JSON.parse(JSON.stringify(getCfg_()));
+  cfg.RINGCENTRAL.CLIENT_SECRET = cfg.RINGCENTRAL.CLIENT_SECRET ? SECRET_MASK : '';
+  cfg.RINGCENTRAL.JWT = cfg.RINGCENTRAL.JWT ? SECRET_MASK : '';
+  cfg.MOMENTUM.API_TOKEN = cfg.MOMENTUM.API_TOKEN ? SECRET_MASK : '';
+  return cfg;
+}
+
+function apiSaveSettings(newCfg) {
+  try {
+    if (!newCfg || typeof newCfg !== 'object') return { ok: false, error: 'Bad payload' };
+    const current = getCfg_();
+
+    // Preserve secrets the user did not re-type.
+    if (newCfg.RINGCENTRAL) {
+      const R = newCfg.RINGCENTRAL;
+      if (R.CLIENT_SECRET === SECRET_MASK) R.CLIENT_SECRET = current.RINGCENTRAL.CLIENT_SECRET;
+      if (R.JWT === SECRET_MASK) R.JWT = current.RINGCENTRAL.JWT;
+    }
+    if (newCfg.MOMENTUM && newCfg.MOMENTUM.API_TOKEN === SECRET_MASK) {
+      newCfg.MOMENTUM.API_TOKEN = current.MOMENTUM.API_TOKEN;
+    }
+
+    // Clean IDs (a full URL pasted by mistake still works).
+    if (newCfg.PARENT_FOLDER_ID) newCfg.PARENT_FOLDER_ID = extractFolderId_(newCfg.PARENT_FOLDER_ID);
+    if (newCfg.FIRST_LOAD_SHEET && newCfg.FIRST_LOAD_SHEET.SPREADSHEET_ID) {
+      newCfg.FIRST_LOAD_SHEET.SPREADSHEET_ID = extractSpreadsheetId_(newCfg.FIRST_LOAD_SHEET.SPREADSHEET_ID);
+    }
+    if (newCfg.MOMENTUM && newCfg.MOMENTUM.SHEET && newCfg.MOMENTUM.SHEET.SPREADSHEET_ID) {
+      newCfg.MOMENTUM.SHEET.SPREADSHEET_ID = extractSpreadsheetId_(newCfg.MOMENTUM.SHEET.SPREADSHEET_ID);
+    }
+
+    // Light validation — warnings, not blockers.
+    const warnings = [];
+    const R = newCfg.RINGCENTRAL || {};
+    if (!newCfg.PARENT_FOLDER_ID || String(newCfg.PARENT_FOLDER_ID).indexOf('PASTE') === 0) {
+      warnings.push('Meetings folder ID is not set — the automation cannot create docs yet.');
+    }
+    if (!newCfg.NOTIFY_EMAIL) warnings.push('Notification email is empty — no morning report will be sent.');
+    if (R.ENABLED && (!R.CLIENT_ID || !R.CLIENT_SECRET || !R.JWT)) {
+      warnings.push('RingCentral is ON but its credentials are incomplete.');
+    }
+    if (!Array.isArray(newCfg.AGENTS) || !newCfg.AGENTS.length) {
+      warnings.push('No agents configured.');
+    } else {
+      newCfg.AGENTS.forEach(function (a, i) {
+        if (!a || !a.name) warnings.push('Agent row ' + (i + 1) + ' has no name.');
+      });
+    }
+    if (newCfg.MOMENTUM && ['off', 'sheet', 'api'].indexOf(newCfg.MOMENTUM.MODE) === -1) {
+      newCfg.MOMENTUM.MODE = 'off';
+    }
+
+    saveCfg_(deepMerge_(DEFAULT_CONFIG, newCfg));
+    return { ok: true, warnings: warnings };
+  } catch (e) {
+    return { ok: false, error: String(e && e.message ? e.message : e) };
+  }
+}
+
+/* ============================== ANALYTICS ============================== */
+
+/**
+ * p = { from:'yyyy-MM-dd', to:'yyyy-MM-dd', agents:[names] (empty = all),
+ *       onlyAnswered:true|false }
+ * Returns per-agent stats (RC + Momentum + First Load) for the chosen range,
+ * including auto-calculated points. Cached 5 minutes (RC rate-limit safety).
+ */
+function apiFetchAnalytics(p) {
+  const cfg = getCfg_();
+  p = p || {};
+  const now = new Date();
+  const toYmd = p.to || Utilities.formatDate(now, TZ, 'yyyy-MM-dd');
+  const fromYmd = p.from || (Utilities.formatDate(now, TZ, 'yyyy-MM') + '-01');
+
+  const days = (ymdToMs_(toYmd) - ymdToMs_(fromYmd)) / 86400000;
+  if (isNaN(days) || days < 0 || days > 31) {
+    return { ok: false, error: 'Date range must be between 1 and 31 days. For longer periods, pull month by month (RingCentral limits each request to about a month).' };
+  }
+
+  const cacheKey = 'an:' + fromYmd + ':' + toYmd + ':' +
+    ((p.agents || []).join(',')) + ':' + String(!!p.onlyAnswered);
+  const cache = CacheService.getScriptCache();
+  const hit = cache.get(cacheKey);
+  if (hit) {
+    const r = JSON.parse(hit);
+    r.cached = true;
+    return r;
+  }
+
+  const range = etDayRangeToUtcIso_(fromYmd, toYmd);
+  const chosen = (p.agents && p.agents.length)
+    ? cfg.AGENTS.filter(function (a) { return p.agents.indexOf(a.name) > -1; })
+    : cfg.AGENTS;
+
+  const data = {};
+  chosen.forEach(function (a) {
+    data[a.name] = { outbound: null, inbound: null, handleSec: null, socialMedia: null,
+                     firstLoad: null, cols: {}, daily: {} };
+  });
+
+  const notes = [], problems = [];
+  if (!chosen.length) problems.push('No agents matched the filter.');
+
+  if (cfg.RINGCENTRAL.ENABLED) {
+    try {
+      const token = rcToken_(cfg.RINGCENTRAL);
+      const rc = Object.assign({}, cfg.RINGCENTRAL);
+
+      // ---- PREFERRED: Analytics API — one request, matches the report ----
+      try {
+        const res = rcAnalyticsForAgents_(token, rc, range.fromIso, range.toIso, chosen);
+        let okCount = 0;
+        chosen.forEach(function (a) {
+          const s = res.byAgent[a.name];
+          if (s && data[a.name]) {
+            data[a.name].outbound = s.outbound;
+            data[a.name].inbound = s.inbound;
+            data[a.name].handleSec = s.handleSec;
+            data[a.name].socialMedia = s.social;
+            data[a.name].daily = {};
+            okCount++;
+          }
+        });
+        if (res.noRecord.length) notes.push('No calls in this period for: ' + res.noRecord.join(', ') + ' (shown as 0).');
+        if (res.socialNote) problems.push(res.socialNote);
+        if (res.handleNote) problems.push(res.handleNote);
+        if (res.debug) problems.push('DIAGNOSTIC: ' + res.debug);
+        if (res.check) notes.push(res.check);
+        notes.push('RingCentral (Analytics API): ' + okCount + ' of ' + chosen.length + ' agents updated.');
+      } catch (e) {
+        // ---- FALLBACK: per-agent call-log ----
+        problems.push('Analytics API failed (' + (e && e.message ? e.message : e) +
+          ') — using the call-log fallback. Add the "Analytics" scope to your RingCentral app to match the Analytics report.');
+        if (typeof p.onlyAnswered === 'boolean') rc.ONLY_COUNT_ANSWERED = p.onlyAnswered;
+        let okCount = 0;
+        chosen.forEach(function (a) {
+          if (!a.rcExtension) { problems.push(a.name + ': no RingCentral ID set'); return; }
+          try {
+            const s = rcStatsForExtension_(token, a.rcExtension, range.fromIso, rc, range.toIso);
+            data[a.name].outbound = s.outbound;
+            data[a.name].inbound = s.inbound;
+            data[a.name].handleSec = s.handleSec;
+            data[a.name].socialMedia = s.social;
+            data[a.name].daily = s.daily || {};
+            okCount++;
+          } catch (e) {
+            problems.push(a.name + ': ' + (e && e.message ? e.message : e));
+          }
+          Utilities.sleep(800);
+        });
+        notes.push('RingCentral (call-log fallback): ' + okCount + ' of ' + chosen.length + ' agents updated.');
+      }
+    } catch (e) {
+      problems.push('RingCentral login failed: ' + (e && e.message ? e.message : e));
+    }
+  } else {
+    notes.push('RingCentral is OFF — enable it in Settings (guide Part B) to see calls and handle time.');
+  }
+
+  const sink = { lines: notes, problems: problems };
+  if (cfg.FIRST_LOAD_SHEET.ENABLED) fetchFirstLoadSheet_(data, sink, fromYmd, toYmd);
+  if (cfg.MOMENTUM.MODE === 'sheet') fetchMomentumSheet_(data, sink);
+  else if (cfg.MOMENTUM.MODE === 'api') fetchMomentumApi_(range.fromIso, range.toIso, data, sink);
+
+  // Auto points for the dashboard: earned per agent, possible from working days
+  if (cfg.POINTS && cfg.POINTS.AUTO) {
+    const fromDate = new Date(ymdToMs_(fromYmd));
+    const toDate = new Date(ymdToMs_(toYmd));
+    const wd = countWorkingDays_(fromDate, toDate);
+    const possible = wd * cfg.POINTS.DAILY_TARGET;
+    Object.keys(data).forEach(function (name) {
+      const a = data[name];
+      if (a.outbound !== null && a.outbound !== undefined) {
+        a.cols['Points Earned'] = Math.round(
+          ((a.outbound || 0) * cfg.POINTS.PER_OUTBOUND_CALL +
+           ((a.handleSec || 0) / 60) * cfg.POINTS.PER_TALK_MINUTE) * 100) / 100;
+        a.cols['Points Possible (MTD)'] = possible;
+      }
+    });
+    notes.push('Points: ' + possible + ' possible for ' + fromYmd + ' to ' + toYmd +
+      ' (' + wd + ' working days x ' + cfg.POINTS.DAILY_TARGET + ').');
+  }
+
+  const result = {
+    ok: true, from: fromYmd, to: toYmd, cached: false,
+    generatedAt: Utilities.formatDate(now, TZ, 'EEE, MMM d yyyy h:mm a') + ' ET',
+    agents: data, notes: notes, problems: problems
+  };
+  try { cache.put(cacheKey, JSON.stringify(result), 300); } catch (e) { /* too big — skip */ }
+  return result;
+}
+
+function ymdToMs_(ymd) {
+  const p = String(ymd).split('-').map(Number);
+  return new Date(p[0], p[1] - 1, p[2]).getTime();
+}
+
+/* ========================= MEETING DOC + SCHEDULE ========================= */
+
+// Builds/refreshes the meeting doc — today by default, or any date (backfill).
+function apiRunMeetingPack(forDateYmd) {
+  let d;
+  if (forDateYmd) {
+    const p = String(forDateYmd).split('-').map(Number);
+    d = new Date(p[0], p[1] - 1, p[2]);
+  }
+  return createMeetingPack(d);
+}
+
+function apiGetSchedule() {
+  let count = 0;
+  ScriptApp.getProjectTriggers().forEach(function (t) {
+    if (t.getHandlerFunction() === 'createMeetingPack') count++;
+  });
+  return { count: count, installed: count >= 3 };
+}
+
+function apiInstallSchedule() { installSchedule(); return apiGetSchedule(); }
+function apiRemoveSchedule() { removeSchedule(); return apiGetSchedule(); }
+
+/*===============================================================================
+  TOOLBOX — one-time helper functions. Run them from the editor dropdown.
+  Safe to leave here; they never run on their own.
+===============================================================================*/
+
+/* Lists every RingCentral user: extension number | name | internal ID.
+   The internal ID (the long number) is what goes in Settings -> Agents. */
+function listRingCentralExtensions() {
+  const CONFIG = getCfg_();
+  const rc = CONFIG.RINGCENTRAL;
+  const token = rcToken_(rc);
+  let page = 1;
+  while (page < 20) {
+    const url = rc.SERVER + '/restapi/v1.0/account/~/extension?perPage=300&page=' + page;
+    const resp = UrlFetchApp.fetch(url, {
+      method: 'get', muteHttpExceptions: true,
+      headers: { 'Authorization': 'Bearer ' + token, 'Accept': 'application/json' }
+    });
+    if (resp.getResponseCode() !== 200) {
+      Logger.log('HTTP ' + resp.getResponseCode() + ': ' + resp.getContentText());
+      return;
+    }
+    const body = JSON.parse(resp.getContentText());
+    (body.records || []).forEach(function (u) {
+      Logger.log('ext ' + u.extensionNumber + ' | ' + u.name + ' | ID ' + u.id);
+    });
+    if (body.navigation && body.navigation.nextPage) page++; else break;
+  }
+  Logger.log('DONE — copy this list and send it to your assistant.');
+}
+
+/* Lists every RingCentral phone number and which extension owns it.
+   Used to find the Social Media Lead line's number (ext 78). */
+function listRingCentralPhoneNumbers() {
+  const CONFIG = getCfg_();
+  const rc = CONFIG.RINGCENTRAL;
+  const token = rcToken_(rc);
+  let page = 1;
+  while (page < 20) {
+    const url = rc.SERVER + '/restapi/v1.0/account/~/phone-number?perPage=300&page=' + page;
+    const resp = UrlFetchApp.fetch(url, {
+      method: 'get', muteHttpExceptions: true,
+      headers: { 'Authorization': 'Bearer ' + token, 'Accept': 'application/json' }
+    });
+    if (resp.getResponseCode() !== 200) {
+      Logger.log('HTTP ' + resp.getResponseCode() + ': ' + resp.getContentText());
+      return;
+    }
+    const body = JSON.parse(resp.getContentText());
+    (body.records || []).forEach(function (p) {
+      Logger.log(p.phoneNumber + ' | ' + (p.type || '') + ' | ext: ' +
+        (p.extension ? p.extension.extensionNumber : '?') + ' | ' + (p.label || ''));
+    });
+    if (body.navigation && body.navigation.nextPage) page++; else break;
+  }
+  Logger.log('DONE — find the Social Media Lead (ext 78) number and paste it into Settings -> RingCentral -> Social media line number.');
+}
+
+/* Lists Momentum pipelines + stages, dumps RAW deals from the mapped stages
+   (where the carrier/quote data + owner IDs live), tries the team list (with
+   retry + per-user fallback) and one full contact. Run and send ALL output. */
+function listMomentumStages() {
+  const CONFIG = getCfg_();
+  const m = CONFIG.MOMENTUM;
+  if (!m.API_TOKEN) { Logger.log('No Momentum API token set (Settings -> Momentum).'); return; }
+
+  // ---- Location ID: Settings first, then auto-detect (with logging) ----
+  let locationId = sanitizeLocationId_(m.LOCATION_ID);
+  if (locationId) {
+    Logger.log('LOCATION ID (from Settings): ' + locationId);
+  } else {
+    Logger.log('Location ID not set in Settings — auto-detecting...');
+    try {
+      const cResp = ghlGet_(m, '/contacts/', '2021-07-28', { limit: 1 });
+      Logger.log('contacts probe: HTTP ' + cResp.getResponseCode());
+      if (cResp.getResponseCode() === 200) {
+        const found = ghlFindLocationId_(JSON.parse(cResp.getContentText()));
+        if (found) locationId = found;
+        else Logger.log('token can read contacts, but the account has none yet');
+      } else {
+        Logger.log('   ' + ghlErrText_(cResp));
+      }
+    } catch (e) { Logger.log('contacts probe error: ' + e); }
+    if (locationId) Logger.log('AUTO-DETECTED Location ID: ' + locationId);
+  }
+  if (!locationId) {
+    Logger.log('Could not auto-detect the Location ID — set it by hand:');
+    Logger.log('1. Open Momentum and click into your location (the main workspace).');
+    Logger.log('2. The web ADDRESS bar shows something like .../location/AbC123xYz/... — the code after /location/ is the Location ID.');
+    Logger.log('3. Copy the whole address (or just the code) into the Dashboard: Settings -> Momentum -> Location ID -> Save.');
+    Logger.log('4. Run listMomentumStages again.');
+    Logger.log('DONE (partial) — send ALL of this output to your assistant.');
+    return;
+  }
+
+  // ---- pipelines + stages ----
+  const pipeByKey = {};
+  try {
+    const pResp = ghlGet_(m, '/opportunities/pipelines', 'v3', { locationId: locationId });
+    Logger.log('pipelines HTTP ' + pResp.getResponseCode());
+    if (pResp.getResponseCode() !== 200) {
+      Logger.log(ghlErrText_(pResp));
+      return;
+    }
+    const pipelines = JSON.parse(pResp.getContentText()).pipelines || [];
+    Logger.log(pipelines.length + ' pipeline(s):');
+    pipelines.forEach(function (p) {
+      pipeByKey[ghlNorm_(p.name)] = p;
+      Logger.log('PIPELINE: ' + p.name + ' (id ' + p.id + ')');
+      (p.stages || []).forEach(function (s) {
+        Logger.log('   stage: ' + s.name + ' (id ' + s.id + ')');
+      });
+    });
+  } catch (e) { Logger.log('pipelines failed: ' + e); return; }
+
+  // ---- RAW deals from each mapped stage (quote data + owner IDs) ----
+  const seenIds = {};
+  let firstContactId = '', quoteContactId = '';
+  const map = m.PIPELINE_MAP || {};
+  Object.keys(map).forEach(function (col) {
+    const cfg = map[col];
+    if (!cfg || !cfg.pipeline || !cfg.stage) return;
+    const p = pipeByKey[ghlNorm_(cfg.pipeline)];
+    if (!p) { Logger.log('MAP "' + col + '": pipeline "' + cfg.pipeline + '" NOT FOUND'); return; }
+    let stage = null;
+    (p.stages || []).forEach(function (s) { if (ghlNorm_(s.name) === ghlNorm_(cfg.stage)) stage = s; });
+    if (!stage) { Logger.log('MAP "' + col + '": stage "' + cfg.stage + '" NOT FOUND in ' + p.name); return; }
+    try {
+      const rResp = ghlGet_(m, '/opportunities/search', 'v3',
+        { locationId: locationId, pipelineId: p.id, pipelineStageId: stage.id,
+          status: cfg.status || 'all', limit: 100 });
+      if (rResp.getResponseCode() !== 200) {
+        Logger.log('MAP "' + col + '": search HTTP ' + rResp.getResponseCode() + ' — ' + ghlErrText_(rResp));
+        return;
+      }
+      const opps = JSON.parse(rResp.getContentText()).opportunities || [];
+      Logger.log('MAP "' + col + '" = ' + p.name + ' / "' + String(stage.name).trim() + '" / status ' +
+        (cfg.status || 'any') + ': ' + opps.length + ' deal(s)');
+      const byOwner = {};
+      opps.forEach(function (o) {
+        const uid = o.assignedTo || '(none)';
+        byOwner[uid] = (byOwner[uid] || 0) + 1;
+        if (o.assignedTo) seenIds[o.assignedTo] = true;
+        if (!firstContactId && o.contactId) firstContactId = o.contactId;
+        if (col === 'Lead/Ins Quotes' && !quoteContactId && o.contactId) quoteContactId = o.contactId;
+      });
+      Object.keys(byOwner).forEach(function (uid) {
+        Logger.log('   owner ' + uid + ': ' + byOwner[uid] + ' deal(s)');
+      });
+      opps.slice(0, 3).forEach(function (o, i) {
+        Logger.log('   --- ' + col + ' sample ' + (i + 1) + ' RAW ---');
+        Logger.log(JSON.stringify(o, null, 2).substring(0, 2500));
+      });
+    } catch (e) { Logger.log('MAP "' + col + '" sample failed: ' + e); }
+    Utilities.sleep(300);
+  });
+
+  // ---- team users (retry + per-user fallback) ----
+  const usersRes = ghlGetUsers_(m, Object.keys(seenIds), locationId);
+  if (usersRes.err) Logger.log('users LIST failed: ' + usersRes.err);
+  const userIds = Object.keys(usersRes.users);
+  if (userIds.length) {
+    Logger.log(userIds.length + ' user(s) resolved:');
+    userIds.forEach(function (id) { Logger.log('USER: ' + usersRes.users[id] + ' | ID ' + id); });
+  } else {
+    Logger.log("No user names could be read — paste each agent's Momentum user ID (from the owner lines above) into Settings -> Agents.");
+  }
+
+  // ---- one full contact (quotes may live in contact custom fields) ----
+  const contactProbe = quoteContactId || firstContactId;
+  if (contactProbe) {
+    try {
+      const cResp = ghlGet_(m, '/contacts/' + contactProbe, '2021-07-28', {});
+      Logger.log('contact detail (' + contactProbe + '): HTTP ' + cResp.getResponseCode());
+      if (cResp.getResponseCode() === 200) {
+        Logger.log(JSON.stringify(JSON.parse(cResp.getContentText()), null, 2).substring(0, 2500));
+      } else {
+        Logger.log('   ' + ghlErrText_(cResp));
+      }
+    } catch (e) { Logger.log('contact detail error: ' + e); }
+  }
+  Logger.log('DONE — send ALL of this output to your assistant.');
+}
+
+/* SOCIAL MEDIA QUEUE diagnostic — run this and send ALL of the output to
+   your assistant. Lists every call queue, finds the Social Media Lead queue,
+   tries every request format RingCentral accepts, and dumps the raw per-user
+   records with answered counts. */
+function testSocialQueue() {
+  const CONFIG = getCfg_();
+  const rc = CONFIG.RINGCENTRAL;
+  if (!rc.CLIENT_ID || !rc.CLIENT_SECRET || !rc.JWT) {
+    Logger.log('RingCentral credentials missing (Settings -> RingCentral).');
+    return;
+  }
+  const token = rcToken_(rc);
+
+  // ---- 1. every call queue on the account --------------------------------
+  let social = null;
+  try {
+    const url = rc.SERVER + '/restapi/v1.0/account/~/extension?type=Department&perPage=300';
+    const resp = UrlFetchApp.fetch(url, {
+      method: 'get', muteHttpExceptions: true,
+      headers: { 'Authorization': 'Bearer ' + token, 'Accept': 'application/json' }
+    });
+    Logger.log('queue list HTTP ' + resp.getResponseCode());
+    if (resp.getResponseCode() !== 200) {
+      Logger.log(resp.getContentText().substring(0, 300));
+      return;
+    }
+    const recs = (JSON.parse(resp.getContentText()).records) || [];
+    recs.forEach(function (e) {
+      Logger.log('QUEUE: ' + e.name + ' | ext ' + e.extensionNumber + ' | id ' + e.id);
+      if (!social && /social/i.test(String(e.name || ''))) social = e;
+    });
+  } catch (e) { Logger.log('queue list failed: ' + e); return; }
+  if (!social) {
+    Logger.log('NO queue with "social" in its name — the Social Media Lead may not be set up as a call queue.');
+    Logger.log('DONE (partial) — send ALL of this output to your assistant.');
+    return;
+  }
+  Logger.log('SOCIAL QUEUE: ' + social.name + ' | ext ' + social.extensionNumber + ' | id ' + social.id);
+
+  // ---- 2. month-to-date range --------------------------------------------
+  const now = new Date();
+  const fromYmd = Utilities.formatDate(now, TZ, 'yyyy-MM') + '-01';
+  const toYmd = Utilities.formatDate(now, TZ, 'yyyy-MM-dd');
+  const range = etDayRangeToUtcIso_(fromYmd, toYmd);
+  let toIso = range.toIso;
+  const nowIso = Utilities.formatDate(new Date(), 'UTC', "yyyy-MM-dd'T'HH:mm:ss'Z'");
+  if (new Date(toIso).getTime() > Date.now()) toIso = nowIso;   // RC ANL-302: no future timeTo
+  const baseBody = rcAnalyticsBody_(range.fromIso, toIso, null, false);
+
+  // ---- 3. PRODUCTION source: the queue's own call log --------------------
+  // Prints what the meeting doc will fill in, plus EVERY leg of EVERY call.
+  // The leg detail will show how RingCentral credits missed calls (it gave
+  // the missed Sep 14 call to Carol Fields — not the last member rung).
+  try {
+    const res = rcSocialQueueAnswered_(token, rc, social, range.fromIso, toIso);
+    Logger.log('QUEUE CALLS THIS MONTH: ' + res.calls + ' (' + res.answered + ' answered)');
+    Logger.log(res.parsed);
+    (res.legs || []).forEach(function (line) { Logger.log(line); });
+    Logger.log('PER-AGENT COUNTS: ' + JSON.stringify(res.map));
+  } catch (e) {
+    Logger.log('queue call log failed: ' + e);
+  }
+  Logger.log('DONE — send ALL of this output to your assistant.');
+}
+
+/* Prints 3 raw RingCentral call records for the first agent with an ID set —
+   shows exactly what fields the API returns (result, duration, etc.).
+   Run this and send the output to your assistant if numbers ever look off. */
+function dumpSampleCalls() {
+  const CONFIG = getCfg_();
+  const rc = CONFIG.RINGCENTRAL;
+  const token = rcToken_(rc);
+  const agent = CONFIG.AGENTS.filter(function (a) { return a.rcExtension; })[0];
+  if (!agent) { Logger.log('No agent has a RingCentral ID set.'); return; }
+  const url = rc.SERVER + '/restapi/v1.0/account/~/extension/' + encodeURIComponent(agent.rcExtension) +
+    '/call-log?view=Detailed&direction=Outbound&perPage=3&page=1' +
+    '&dateFrom=' + monthStartUtcIso_(new Date());
+  const resp = rcGet_(url, token);
+  Logger.log('HTTP ' + resp.getResponseCode() + ' — agent: ' + agent.name);
+  const body = JSON.parse(resp.getContentText());
+  (body.records || []).forEach(function (r, i) {
+    Logger.log('--- record ' + (i + 1) + ' ---');
+    Logger.log('result: ' + r.result + ' | duration: ' + r.duration +
+      ' | startTime: ' + r.startTime + ' | to: ' + (r.to ? r.to.phoneNumber : '?'));
+    Logger.log(JSON.stringify(r).substring(0, 900));
+  });
+  Logger.log('DONE — send this to your assistant.');
+}
+
+/* Runs the RingCentral Analytics aggregate request MONTH-TO-DATE and logs
+   the RAW responses: current endpoint, legacy endpoint (talk time), and the
+   Social Media line. Shows exactly which fields the API returns.
+   Run once and send ALL of the output to your assistant. */
+function dumpAnalyticsResponse() {
+  const CONFIG = getCfg_();
+  const rc = CONFIG.RINGCENTRAL;
+  if (!rc.CLIENT_ID || !rc.CLIENT_SECRET || !rc.JWT) { Logger.log('RingCentral credentials missing.'); return; }
+  const now = new Date();
+  const toYmd = Utilities.formatDate(now, TZ, 'yyyy-MM-dd');
+  const fromYmd = Utilities.formatDate(now, TZ, 'yyyy-MM') + '-01';
+  const range = etDayRangeToUtcIso_(fromYmd, toYmd);
+  try {
+    const token = rcToken_(rc);
+
+    // ---- current Analytics endpoint ----
+    const records = rcAnalyticsRecords_(token, rc, rcAnalyticsBody_(range.fromIso, range.toIso, null, true));
+    Logger.log('=== ANALYTICS API (month to date ' + fromYmd + ' to ' + toYmd + '): ' +
+      records.length + ' user record(s) ===');
+    for (let i = 0; i < Math.min(3, records.length); i++) {
+      Logger.log('--- RECORD ' + (i + 1) + ' RAW ---');
+      Logger.log(JSON.stringify(records[i], null, 2));
+    }
+    if (records.length) {
+      Logger.log('--- PARSED SUMMARY (all users) ---');
+      records.map(rcParseAnalyticsRecord_).forEach(function (p) {
+        Logger.log(p.name + ' | ext ' + p.ext + ' | id ' + p.id + ' | total ' + p.totalCalls +
+          ' = ' + p.outbound + ' out + ' + p.inbound + ' in | answered ' + p.answered +
+          ' | origin int/ext ' + p.originInternal + '/' + p.originExternal +
+          ' | missed ' + p.resultMissed + ' | vm ' + p.resultVoicemail +
+          ' | handle ' + secondsToHMS_(p.handleSec) + ' (out ' + secondsToHMS_(p.handleSecOut) + ')');
+      });
+    }
+
+    // ---- legacy Analytics endpoint (older connection — may carry talk time) ----
+    try {
+      const legacy = rcAnalyticsRecords_(token, rc, rcLegacyAnalyticsBody_(range.fromIso, range.toIso),
+        '/analytics/phone/performance/v1/accounts/~/calls/aggregate');
+      Logger.log('=== LEGACY ANALYTICS ENDPOINT: ' + legacy.length + ' user record(s) ===');
+      if (legacy.length) {
+        Logger.log('--- LEGACY RECORD 1 RAW ---');
+        Logger.log(JSON.stringify(legacy[0], null, 2));
+        legacy.map(rcParseAnalyticsRecord_).forEach(function (p) {
+          Logger.log(p.name + ' | total ' + p.totalCalls + ' = ' + p.outbound + ' + ' + p.inbound +
+            ' | handle ' + secondsToHMS_(p.handleSec) + ' (out ' + secondsToHMS_(p.handleSecOut) + ')');
+        });
+      }
+    } catch (e) {
+      Logger.log('LEGACY ENDPOINT failed: ' + e);
+    }
+
+    // ---- Social Media line ----
+    const socialNum = normalizePhone_(rc.SOCIAL_MEDIA_NUMBER);
+    if (socialNum) {
+      const sRecs = rcAnalyticsRecords_(token, rc,
+        rcAnalyticsBody_(range.fromIso, range.toIso, { calledNumbers: [socialNum] }, false));
+      Logger.log('=== SOCIAL LINE ' + socialNum + ': ' + sRecs.length + ' user record(s) ===');
+      if (sRecs.length) {
+        Logger.log('--- SOCIAL RECORD 1 RAW ---');
+        Logger.log(JSON.stringify(sRecs[0], null, 2));
+        sRecs.map(rcParseAnalyticsRecord_).forEach(function (p) {
+          Logger.log(p.name + ' | total ' + p.totalCalls + ' | answered ' + p.answered);
+        });
+      }
+    }
+    // ---- all company numbers (shows the Social line's real volume) ----
+    try {
+      const cnRecs = rcAnalyticsRecords_(token, rc,
+        rcAnalyticsBody_(range.fromIso, range.toIso, null, false, 'CompanyNumbers'));
+      Logger.log('=== COMPANY NUMBERS: ' + cnRecs.length + ' number record(s) ===');
+      if (cnRecs.length) {
+        Logger.log('--- NUMBER RECORD 1 RAW ---');
+        Logger.log(JSON.stringify(cnRecs[0], null, 2));
+        cnRecs.map(rcParseAnalyticsRecord_).forEach(function (p) {
+          Logger.log((p.name || p.ext || p.id) + ' | total ' + p.totalCalls +
+            ' = ' + p.outbound + ' out + ' + p.inbound + ' in | answered ' + p.answered);
+        });
+      }
+    } catch (e) {
+      Logger.log('COMPANY NUMBERS failed: ' + e);
+    }
+    Logger.log('DONE — send ALL of this output to your assistant.');
+  } catch (e) {
+    Logger.log('FAILED: ' + e);
+    Logger.log('If this is HTTP 403 / access denied: add the "Analytics" scope in the RingCentral Developer Console (your app -> Scopes), save, then run again.');
+  }
+}
+
+/* Logs the layout of the First Load Factored Google Sheet — every tab name
+   plus its first 20 rows x 10 columns — so the agent-name and value columns
+   can be identified. Run once and send the output to your assistant. */
+function dumpFirstLoadSheet() {
+  const CONFIG = getCfg_();
+  const fl = CONFIG.FIRST_LOAD_SHEET;
+  if (!fl.SPREADSHEET_ID) { Logger.log('First Load sheet ID is not set in Settings.'); return; }
+  const ss = SpreadsheetApp.openById(extractSpreadsheetId_(fl.SPREADSHEET_ID));
+  Logger.log('Spreadsheet: "' + ss.getName() + '"');
+  ss.getSheets().forEach(function (sheet) {
+    Logger.log('');
+    Logger.log('=== TAB "' + sheet.getName() + '" (' + sheet.getLastRow() + ' rows x ' +
+      sheet.getLastColumn() + ' columns) ===');
+    if (sheet.getLastRow() > 0 && sheet.getLastColumn() > 0) {
+      const rows = Math.min(20, sheet.getLastRow());
+      const cols = Math.min(10, sheet.getLastColumn());
+      sheet.getRange(1, 1, rows, cols).getValues().forEach(function (row, i) {
+        Logger.log('row ' + (i + 1) + ': ' +
+          row.map(function (v) { return v === '' ? '·' : String(v); }).join(' | '));
+      });
+    }
+  });
+  Logger.log('DONE — send this output to your assistant.');
+}

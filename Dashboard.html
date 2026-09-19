@@ -1,0 +1,1052 @@
+<!DOCTYPE html>
+<!--
+  QP TRUCKING SOLUTIONS — AGENT DASHBOARD
+  Paste into the SAME Apps Script project as a file named exactly "Dashboard"
+  (+ Add file -> HTML). Deploy as a Web App (guide Part E) and open the URL.
+
+  NOTE: this page only works when served by Google Apps Script — it talks to
+  your script through google.script.run. Opened as a plain local file it will
+  show a notice instead (that is expected).
+-->
+<html>
+<head>
+  <base target="_top">
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>QP Agent Dashboard</title>
+  <script src="https://cdn.jsdelivr.net/npm/chart.js@4.4.1/dist/chart.umd.min.js"></script>
+  <style>
+    :root {
+      --navy: #16294d; --navy2: #1e3a8a; --orange: #f97316; --teal: #0d9488;
+      --bg: #eef1f6; --card: #ffffff; --line: #dde3ee; --txt: #1f2937;
+      --muted: #6b7280; --good: #16a34a; --bad: #dc2626; --warnbg: #fff7ed;
+    }
+    * { box-sizing: border-box; }
+    body { margin: 0; font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Arial, sans-serif;
+           background: var(--bg); color: var(--txt); font-size: 14px; }
+    header { background: var(--navy); color: #fff; padding: 10px 20px; display: flex;
+             align-items: center; gap: 16px; flex-wrap: wrap; position: sticky; top: 0; z-index: 50; }
+    header h1 { font-size: 17px; margin: 0; font-weight: 700; }
+    header .logo { background: var(--orange); color: #fff; font-weight: 800; border-radius: 8px;
+                   padding: 4px 10px; font-size: 13px; letter-spacing: .5px; }
+    nav { margin-left: auto; display: flex; gap: 6px; }
+    nav button { border: 0; background: rgba(255,255,255,.12); color: #fff; padding: 8px 14px;
+                 border-radius: 8px; cursor: pointer; font-size: 13px; font-weight: 600; }
+    nav button.active { background: var(--orange); }
+    main { max-width: 1200px; margin: 0 auto; padding: 18px 16px 60px; }
+    .card { background: var(--card); border: 1px solid var(--line); border-radius: 12px;
+            padding: 16px; margin-bottom: 16px; box-shadow: 0 1px 2px rgba(22,41,77,.06); }
+    .card h3 { margin: 0 0 12px; font-size: 14px; text-transform: uppercase; letter-spacing: .4px;
+               color: var(--muted); }
+    .grid2 { display: grid; grid-template-columns: 1fr 1fr; gap: 16px; }
+    @media (max-width: 900px) { .grid2 { grid-template-columns: 1fr; } }
+    .kpi-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(150px, 1fr)); gap: 12px; }
+    .kpi { background: var(--card); border: 1px solid var(--line); border-radius: 12px; padding: 14px; }
+    .kpi .v { font-size: 24px; font-weight: 800; color: var(--navy); }
+    .kpi .l { font-size: 12px; color: var(--muted); margin-top: 2px; }
+    .filters { display: flex; flex-wrap: wrap; gap: 10px; align-items: end; }
+    .field { display: flex; flex-direction: column; gap: 4px; }
+    .field label { font-size: 11px; color: var(--muted); font-weight: 700; text-transform: uppercase; }
+    input, select { padding: 8px 10px; border: 1px solid var(--line); border-radius: 8px;
+                    font-size: 13px; background: #fff; color: var(--txt); min-width: 60px; }
+    input[type="text"], input[type="password"], input[type="email"], select { width: 100%; }
+    .btn { padding: 9px 16px; border-radius: 8px; border: 1px solid var(--line); background: #fff;
+           cursor: pointer; font-size: 13px; font-weight: 600; color: var(--txt); }
+    .btn:hover { background: #f6f8fc; }
+    .btn.primary { background: var(--navy2); border-color: var(--navy2); color: #fff; }
+    .btn.primary:hover { background: var(--navy); }
+    .btn.accent { background: var(--orange); border-color: var(--orange); color: #fff; }
+    .btn.danger { background: #fff; border-color: #fca5a5; color: var(--bad); }
+    .btn:disabled { opacity: .55; cursor: wait; }
+    .chips { display: flex; flex-wrap: wrap; gap: 6px; }
+    .chip { border: 1px solid var(--line); background: #fff; border-radius: 999px; padding: 5px 12px;
+            cursor: pointer; font-size: 12.5px; font-weight: 600; color: var(--muted); user-select: none; }
+    .chip.on { background: var(--navy2); border-color: var(--navy2); color: #fff; }
+    .presets { display: flex; gap: 6px; flex-wrap: wrap; }
+    .presets .btn { padding: 6px 10px; font-size: 12px; }
+    .tbl-wrap { overflow-x: auto; }
+    table.tbl { border-collapse: collapse; width: 100%; font-size: 13px; }
+    table.tbl th { background: var(--navy); color: #fff; padding: 9px 10px; text-align: right;
+                   white-space: nowrap; cursor: pointer; position: sticky; top: 0; }
+    table.tbl th:first-child, table.tbl td:first-child { text-align: left; }
+    table.tbl td { padding: 8px 10px; border-bottom: 1px solid var(--line); text-align: right;
+                   white-space: nowrap; }
+    table.tbl tr:nth-child(even) td { background: #f8fafc; }
+    table.tbl th .arr { opacity: .7; font-size: 10px; }
+    .note { border-radius: 10px; padding: 10px 14px; margin: 10px 0; font-size: 13px;
+            background: #eff6ff; border: 1px solid #bfdbfe; }
+    .note.warn { background: var(--warnbg); border-color: #fed7aa; }
+    .note.err { background: #fef2f2; border-color: #fecaca; }
+    .sec { border-top: 1px solid var(--line); margin-top: 18px; padding-top: 14px; }
+    .sec:first-of-type { border-top: 0; margin-top: 0; padding-top: 0; }
+    .sec h3 { display: flex; align-items: center; gap: 8px; }
+    .form-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(220px, 1fr)); gap: 12px; }
+    .agents-tbl input { min-width: 90px; }
+    .agents-tbl, .stage-tbl { width: 100%; border-collapse: collapse; }
+    .agents-tbl th, .stage-tbl th { text-align: left; font-size: 11px; color: var(--muted);
+                                    text-transform: uppercase; padding: 4px 6px; }
+    .agents-tbl td, .stage-tbl td { padding: 4px 6px; }
+    .icon-btn { border: 0; background: none; color: var(--bad); font-size: 15px; cursor: pointer; }
+    pre.log { background: #0f172a; color: #d1fae5; padding: 14px; border-radius: 10px;
+              font-size: 12px; overflow-x: auto; white-space: pre-wrap; }
+    .toast { position: fixed; bottom: 18px; left: 50%; transform: translateX(-50%);
+             background: var(--navy); color: #fff; padding: 10px 20px; border-radius: 999px;
+             font-size: 13px; font-weight: 600; box-shadow: 0 6px 20px rgba(0,0,0,.25);
+             display: none; z-index: 100; }
+    .toast.err { background: var(--bad); }
+    .muted { color: var(--muted); font-size: 12px; }
+    .flex { display: flex; gap: 10px; align-items: center; flex-wrap: wrap; }
+    .preview-note { max-width: 620px; margin: 80px auto; padding: 30px; background: #fff;
+                    border-radius: 14px; border: 1px solid var(--line); font-size: 15px; line-height: 1.6; }
+    .hidden { display: none !important; }
+    .canvas-box { height: 300px; }
+  </style>
+</head>
+<body>
+
+<header>
+  <span class="logo">QP TRUCKING</span>
+  <h1>Agent Dashboard</h1>
+  <nav>
+    <button id="tab-analytics" class="active" onclick="showTab('analytics')">📊 Analytics</button>
+    <button id="tab-settings" onclick="showTab('settings')">⚙️ Settings</button>
+    <button id="tab-meeting" onclick="showTab('meeting')">📄 Meeting Doc</button>
+  </nav>
+</header>
+
+<main>
+
+  <!-- ============================ ANALYTICS ============================ -->
+  <section id="view-analytics">
+
+    <div class="card">
+      <h3>Filters</h3>
+      <div class="filters">
+        <div class="field"><label>From</label><input type="date" id="from"></div>
+        <div class="field"><label>To</label><input type="date" id="to"></div>
+        <div class="field"><label>Counting</label>
+          <select id="onlyAnswered"><option value="true">Answered calls only</option>
+          <option value="false">All call attempts</option></select>
+        </div>
+        <div class="field"><label>&nbsp;</label>
+          <button class="btn primary" id="btnRefresh" onclick="loadAnalytics()">↻ Refresh</button>
+        </div>
+        <div class="field"><label>&nbsp;</label>
+          <button class="btn" id="btnCsv" onclick="exportCsv()">⬇ Download CSV</button>
+        </div>
+      </div>
+      <div class="sec" style="border:0;padding-top:10px;margin-top:10px;">
+        <div class="presets">
+          <span class="muted" style="align-self:center;margin-right:4px;">Quick range:</span>
+          <button class="btn" onclick="preset('today')">Today</button>
+          <button class="btn" onclick="preset('mtd')">This month</button>
+          <button class="btn" onclick="preset('d7')">Last 7 days</button>
+          <button class="btn" onclick="preset('d30')">Last 30 days</button>
+        </div>
+      </div>
+      <div class="sec">
+        <div class="flex"><span class="muted">Agents:</span>
+          <button class="btn" style="padding:4px 10px;font-size:12px;" onclick="toggleAllAgents(true)">All</button>
+          <button class="btn" style="padding:4px 10px;font-size:12px;" onclick="toggleAllAgents(false)">None</button>
+        </div>
+        <div class="chips" id="agentChips" style="margin-top:8px;"></div>
+      </div>
+    </div>
+
+    <div class="kpi-grid" id="kpis"></div>
+    <div style="height:14px;"></div>
+
+    <div id="dataNotes"></div>
+
+    <div class="grid2">
+      <div class="card"><h3>Calls by agent</h3><div class="canvas-box"><canvas id="chartCalls"></canvas></div></div>
+      <div class="card"><h3>Handle time by agent (minutes)</h3><div class="canvas-box"><canvas id="chartHandle"></canvas></div></div>
+    </div>
+    <div class="card"><h3>Daily call trend (selected agents combined)</h3><div class="canvas-box"><canvas id="chartTrend"></canvas></div></div>
+
+    <div class="card">
+      <h3>Agent stats — click a column header to sort</h3>
+      <div class="tbl-wrap"><table class="tbl" id="statsTable">
+        <thead></thead><tbody></tbody>
+      </table></div>
+      <div class="muted" style="margin-top:8px;" id="tableMeta"></div>
+    </div>
+  </section>
+
+  <!-- ============================ SETTINGS ============================ -->
+  <section id="view-settings" class="hidden">
+
+    <div class="card">
+      <h3>Settings</h3>
+      <div class="muted" style="margin-bottom:6px;">
+        Everything the automation uses. Secrets are shown as "saved — leave blank to keep".
+        Changes apply immediately after Save (no code editing needed).
+      </div>
+
+      <div class="sec">
+        <h3>📁 Meetings &amp; notifications</h3>
+        <div class="form-grid">
+          <div class="field"><label>Meetings folder ID (Drive)</label>
+            <input type="text" id="s_folderId" placeholder="from the Drive folder URL"></div>
+          <div class="field"><label>Notification email</label>
+            <input type="email" id="s_email"></div>
+          <div class="field"><label>Notification email 2 (optional)</label>
+            <input type="email" id="s_email2" placeholder="both people get the morning report"></div>
+        </div>
+      </div>
+
+      <div class="sec">
+        <h3>🏆 Bonus contest (doc page 2)</h3>
+        <div class="form-grid">
+          <div class="field"><label>Contest start</label><input type="date" id="s_bnStart"></div>
+          <div class="field"><label>Contest end</label><input type="date" id="s_bnEnd"></div>
+          <div class="field"><label>Business name (for review lookups)</label>
+            <input type="text" id="s_bnBiz" placeholder="QP Trucking Solutions"></div>
+          <div class="field"><label>Google Places API key (optional)</label>
+            <input type="text" id="s_bnGKey" placeholder="adds review totals to the morning email"></div>
+          <div class="field"><label>Trustpilot API key (optional)</label>
+            <input type="text" id="s_bnTKey" placeholder="adds review totals to the morning email"></div>
+        </div>
+        <table class="agents-tbl" id="bonusRows">
+          <thead><tr><th>Bonus category (must match the doc table)</th><th>Amount</th><th>Metric</th><th></th></tr></thead>
+          <tbody></tbody>
+        </table>
+        <button class="btn" style="margin-top:8px;" onclick="addBonusRow('', '', 'outbound')">+ Add bonus</button>
+        <div style="margin-top:14px;">
+          <b>Review tracker</b> &mdash; the number of reviews each agent earned during this contest
+          (type it here when a review lands; it feeds the review bonus rows):
+        </div>
+        <table class="agents-tbl" id="reviewRows">
+          <thead><tr><th>Agent</th><th>Google / Video</th><th>Trustpilot</th><th>BBB / Facebook</th></tr></thead>
+          <tbody></tbody>
+        </table>
+      </div>
+
+      <div class="sec">
+        <h3>👥 Agents</h3>
+        <table class="agents-tbl" id="agentRows">
+          <thead><tr><th>Agent name (must match the doc table)</th><th>RingCentral ext.</th><th>GHL user ID (Momentum API)</th><th></th></tr></thead>
+          <tbody></tbody>
+        </table>
+        <button class="btn" style="margin-top:8px;" onclick="addAgentRow('', '', '')">+ Add agent</button>
+      </div>
+
+      <div class="sec">
+        <h3>📞 RingCentral</h3>
+        <div class="form-grid">
+          <div class="field"><label>Enabled</label>
+            <select id="s_rcEnabled"><option value="true">ON</option><option value="false">OFF</option></select></div>
+          <div class="field"><label>Client ID</label><input type="text" id="s_rcClientId"></div>
+          <div class="field"><label>Client secret</label><input type="password" id="s_rcSecret" placeholder=""></div>
+          <div class="field"><label>JWT credential</label><input type="password" id="s_rcJwt" placeholder=""></div>
+          <div class="field"><label>Counting rule</label>
+            <select id="s_rcAnswered"><option value="true">Answered calls only</option><option value="false">All attempts</option></select></div>
+          <div class="field"><label>Social media line number (optional)</label>
+            <input type="text" id="s_rcSocial" placeholder="+18175550100"></div>
+        </div>
+      </div>
+
+      <div class="sec">
+        <h3>🧾 First Load Factored (Google Sheet)</h3>
+        <div class="form-grid">
+          <div class="field"><label>Enabled</label>
+            <select id="s_flEnabled"><option value="true">ON</option><option value="false">OFF</option></select></div>
+          <div class="field"><label>Spreadsheet ID</label><input type="text" id="s_flSs"></div>
+          <div class="field"><label>Tab name</label><input type="text" id="s_flTab"></div>
+          <div class="field"><label>Agent column</label><input type="text" id="s_flAgentCol" maxlength="3"></div>
+          <div class="field"><label>Value column</label><input type="text" id="s_flValCol" maxlength="3"></div>
+        </div>
+      </div>
+
+      <div class="sec">
+        <h3>🚀 Momentum CRM</h3>
+        <div class="form-grid">
+          <div class="field"><label>Mode</label>
+            <select id="s_momMode">
+              <option value="off">OFF — update manually in the doc</option>
+              <option value="sheet">Google Sheet (webhook or manual paste)</option>
+              <option value="api">Momentum / GoHighLevel API</option>
+            </select></div>
+          <div class="field"><label>API base URL</label><input type="text" id="s_momBase"></div>
+          <div class="field"><label>API token (PIT-…)</label><input type="password" id="s_momToken" placeholder=""></div>
+          <div class="field"><label>Location ID (paste your Momentum web address — or leave empty)</label><input type="text" id="s_momLoc" placeholder="…/location/AbC123xYz/… or the bare ID"></div>
+          <div class="field"><label>Sheet: spreadsheet ID</label><input type="text" id="s_momSs"></div>
+          <div class="field"><label>Sheet: tab name</label><input type="text" id="s_momTab"></div>
+          <div class="field"><label>Sheet: agent column</label><input type="text" id="s_momAgentCol" maxlength="3"></div>
+        </div>
+        <div style="margin-top:10px;">
+          <div class="muted">Pipeline → table column mapping (API mode):</div>
+          <table class="stage-tbl" id="pipeMapRows">
+            <thead><tr><th>Doc column</th><th>Pipeline</th><th>Stage</th><th>Status</th><th>Count</th><th></th></tr></thead>
+            <tbody></tbody>
+          </table>
+          <button class="btn" style="margin-top:8px;" onclick="addPipeMapRow('', '', '', '', '')">+ Add mapping</button>
+        </div>
+      </div>
+
+      <div class="sec">
+        <h3>📝 Meeting doc header</h3>
+        <div class="field" style="max-width:340px;"><label>Write the date into the header line</label>
+          <select id="s_hdrDate"><option value="true">Yes — "Updated on Wed, Sep 9, 2026 …"</option>
+          <option value="false">No — leave the header text untouched</option></select>
+        </div>
+      </div>
+
+      <div class="sec flex">
+        <button class="btn accent" id="btnSave" onclick="saveSettings()">💾 Save settings</button>
+        <span id="saveStatus" class="muted"></span>
+      </div>
+      <div id="saveWarnings"></div>
+    </div>
+  </section>
+
+  <!-- ============================ MEETING DOC ============================ -->
+  <section id="view-meeting" class="hidden">
+    <div class="card">
+      <h3>Create / refresh a meeting doc</h3>
+      <div class="muted" style="margin-bottom:10px;">
+        Runs the same job the 5 AM ET trigger runs — creates the dated folder, copies the previous
+        doc, updates the header and fills the table. Pick a past date to rebuild an older doc.
+        Takes 10–30 seconds. You'll also get the confirmation email.
+      </div>
+      <div class="flex">
+        <div class="field"><label>Date</label><input type="date" id="runDate"></div>
+        <button class="btn primary" id="btnRun" onclick="runNow()">▶ Run now</button>
+      </div>
+      <pre class="log hidden" id="runLog" style="margin-top:14px;"></pre>
+    </div>
+
+    <div class="card">
+      <h3>Schedule (Mon / Wed / Fri)</h3>
+      <div class="flex">
+        <span id="schedStatus" class="muted">checking…</span>
+      </div>
+      <div class="flex" style="margin-top:10px;">
+        <button class="btn primary" onclick="installSched()">Install 5 AM ET schedule</button>
+        <button class="btn danger" onclick="removeSched()">Remove schedule</button>
+      </div>
+    </div>
+  </section>
+
+</main>
+
+<div class="toast" id="toastEl"></div>
+
+<datalist id="colnames">
+  <option value="Term Sheets"></option>
+  <option value="Lead/Ins Quotes"></option>
+  <option value="Premium Finance Quotes"></option>
+  <option value="Policies Bound"></option>
+  <option value="Premium Written"></option>
+  <option value="Points Earned"></option>
+  <option value="Points Possible (MTD)"></option>
+  <option value="Social Media Line Answered"></option>
+</datalist>
+
+<script>
+/* =============================== state =============================== */
+var SETTINGS = null;          // apiGetSettings result (secrets masked)
+var LAST = null;              // last analytics result
+var CHARTS = {};              // Chart.js instances
+var SORT = { key: 'name', dir: 1 };
+var AGENT_SELECTION = {};     // name -> true/false
+
+var MOMENTUM_FIELDS = ['Term Sheets', 'Lead/Ins Quotes', 'Premium Finance Quotes',
+  'Policies Bound', 'Premium Written', 'Points Earned', 'Points Possible (MTD)',
+  'Social Media Line Answered'];
+var SHORT_HEADER = {
+  'Term Sheets': 'Term Sheets', 'Lead/Ins Quotes': 'Lead/Ins',
+  'Premium Finance Quotes': 'Prem Fin', 'Policies Bound': 'Policies',
+  'Premium Written': 'Prem Written', 'Points Earned': 'Points',
+  'Points Possible (MTD)': 'Possible', 'Social Media Line Answered': 'Social'
+};
+
+/* =============================== boot =============================== */
+window.addEventListener('load', function () {
+  if (typeof google === 'undefined' || !google.script || !google.script.run) {
+    document.body.innerHTML =
+      '<div class="preview-note"><b>QP Agent Dashboard</b><br><br>' +
+      'This is the dashboard UI file. It only works after you paste it into ' +
+      'Google Apps Script (as the HTML file <b>Dashboard</b>) and deploy the ' +
+      'project as a Web App — see <b>SETUP-GUIDE.md, Part E</b>.' +
+      '<br><br>Opened outside Apps Script it cannot reach your data (by design).</div>';
+    return;
+  }
+  var today = etToday();
+  document.getElementById('to').value = today;
+  document.getElementById('from').value = today.slice(0, 8) + '01';
+  document.getElementById('runDate').value = today;
+  loadSettings(function () {
+    loadAnalytics();
+  });
+  loadSchedule();
+});
+
+function showTab(name) {
+  ['analytics', 'settings', 'meeting'].forEach(function (n) {
+    document.getElementById('view-' + n).classList.toggle('hidden', n !== name);
+    document.getElementById('tab-' + n).classList.toggle('active', n === name);
+  });
+}
+
+/* =============================== helpers =============================== */
+function el(id) { return document.getElementById(id); }
+
+function call(fn) {
+  var args = Array.prototype.slice.call(arguments, 1);
+  return new Promise(function (resolve, reject) {
+    var r = google.script.run
+      .withSuccessHandler(resolve)
+      .withFailureHandler(function (e) { reject(new Error(e && e.message ? e.message : String(e))); });
+    r[fn].apply(r, args);
+  });
+}
+
+function etToday() {
+  return new Intl.DateTimeFormat('en-CA', { timeZone: 'America/New_York' }).format(new Date());
+}
+function etDate(d) {
+  return new Intl.DateTimeFormat('en-CA', { timeZone: 'America/New_York' }).format(d);
+}
+function hms(sec) {
+  if (!sec || sec <= 0) return '0';
+  var h = Math.floor(sec / 3600), m = Math.floor((sec % 3600) / 60), s = Math.floor(sec % 60);
+  var p = function (n) { return (n < 10 ? '0' : '') + n; };
+  return h + ':' + p(m) + ':' + p(s);
+}
+function num(v) { return (v === null || v === undefined || v === '') ? '–' : Number(v).toLocaleString(); }
+function esc(s) {
+  return String(s).replace(/[&<>"']/g, function (c) {
+    return { '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c];
+  });
+}
+var toastTimer = null;
+function toast(msg, isErr) {
+  var t = el('toastEl');
+  t.textContent = msg;
+  t.className = 'toast' + (isErr ? ' err' : '');
+  t.style.display = 'block';
+  clearTimeout(toastTimer);
+  toastTimer = setTimeout(function () { t.style.display = 'none'; }, 4000);
+}
+function busy(id, on, label) {
+  var b = el(id);
+  if (!b) return;
+  b.disabled = on;
+  if (on) { b.dataset.old = b.textContent; b.textContent = label || '⏳ Working…'; }
+  else if (b.dataset.old) { b.textContent = b.dataset.old; }
+}
+
+/* =============================== analytics =============================== */
+function preset(kind) {
+  var today = etToday();
+  var from = today, to = today;
+  var t = new Date();
+  if (kind === 'mtd') { from = today.slice(0, 8) + '01'; }
+  if (kind === 'd7') { from = etDate(new Date(t.getTime() - 6 * 864e5)); }
+  if (kind === 'd30') { from = etDate(new Date(t.getTime() - 29 * 864e5)); }
+  el('from').value = from; el('to').value = to;
+  loadAnalytics();
+}
+
+function selectedAgents() {
+  var sel = [];
+  if (SETTINGS) {
+    SETTINGS.AGENTS.forEach(function (a) {
+      if (AGENT_SELECTION[a.name] !== false) sel.push(a.name);
+    });
+  }
+  return sel;
+}
+
+function toggleAllAgents(on) {
+  if (!SETTINGS) return;
+  SETTINGS.AGENTS.forEach(function (a) { AGENT_SELECTION[a.name] = on; });
+  renderChips();
+  loadAnalytics();
+}
+
+function toggleAgent(name) {
+  AGENT_SELECTION[name] = !(AGENT_SELECTION[name] !== false);
+  renderChips();
+  loadAnalytics();
+}
+
+function renderChips() {
+  var box = el('agentChips');
+  box.innerHTML = '';
+  if (!SETTINGS) return;
+  SETTINGS.AGENTS.forEach(function (a) {
+    var c = document.createElement('span');
+    c.className = 'chip' + (AGENT_SELECTION[a.name] !== false ? ' on' : '');
+    c.textContent = a.name;
+    c.onclick = function () { toggleAgent(a.name); };
+    box.appendChild(c);
+  });
+}
+
+function loadAnalytics() {
+  busy('btnRefresh', true, '⏳ Pulling data…');
+  call('apiFetchAnalytics', {
+    from: el('from').value,
+    to: el('to').value,
+    agents: selectedAgents(),
+    onlyAnswered: el('onlyAnswered').value === 'true'
+  }).then(function (res) {
+    busy('btnRefresh', false);
+    if (!res.ok) { toast(res.error || 'Failed to load data', true); return; }
+    LAST = res;
+    render();
+  }).catch(function (e) {
+    busy('btnRefresh', false);
+    toast('Failed: ' + e.message, true);
+  });
+}
+
+function render() {
+  renderKpis();
+  renderNotes();
+  renderCharts();
+  renderTable();
+}
+
+function agentsArr() {
+  return LAST ? Object.keys(LAST.agents).map(function (k) {
+    var a = LAST.agents[k]; a.name = k; return a;
+  }) : [];
+}
+
+function renderKpis() {
+  var rows = agentsArr();
+  var out = 0, inn = 0, handle = 0, calls = 0;
+  rows.forEach(function (a) {
+    if (a.outbound !== null && a.outbound !== undefined) { out += a.outbound; inn += a.inbound; }
+    handle += a.handleSec || 0;
+  });
+  calls = out + inn;
+  var pctSum = 0, pctN = 0;
+  rows.forEach(function (a) {
+    var pe = parseFloat(a.cols['Points Earned']), pp = parseFloat(a.cols['Points Possible (MTD)']);
+    if (!isNaN(pe) && !isNaN(pp) && pp > 0) { pctSum += 100 * pe / pp; pctN++; }
+  });
+  var cards = [
+    { v: num(out), l: 'Outbound calls' },
+    { v: num(inn), l: 'Inbound calls' },
+    { v: num(calls), l: 'Total calls' },
+    { v: hms(handle), l: 'Total handle time' },
+    { v: calls ? hms(Math.round(handle / calls)) : '–', l: 'Avg handle / call' },
+    { v: pctN ? (pctSum / pctN).toFixed(1) + '%' : '–', l: 'Avg % achieved' }
+  ];
+  el('kpis').innerHTML = cards.map(function (c) {
+    return '<div class="kpi"><div class="v">' + c.v + '</div><div class="l">' + c.l + '</div></div>';
+  }).join('');
+}
+
+function renderNotes() {
+  var html = '';
+  if (LAST.cached) html += '<div class="note">Served from a 5-minute cache — click Refresh again in a few minutes for fresh numbers.</div>';
+  (LAST.notes || []).forEach(function (n) { html += '<div class="note">' + esc(n) + '</div>'; });
+  (LAST.problems || []).forEach(function (p) { html += '<div class="note err">⚠️ ' + esc(p) + '</div>'; });
+  el('dataNotes').innerHTML = html;
+}
+
+function renderCharts() {
+  Object.keys(CHARTS).forEach(function (k) { try { CHARTS[k].destroy(); } catch (e) {} });
+  CHARTS = {};
+  if (typeof Chart === 'undefined') return;   // CDN blocked — tables still work
+
+  var rows = agentsArr();
+  var labels = rows.map(function (a) { return a.name; });
+
+  CHARTS.calls = new Chart(el('chartCalls'), {
+    type: 'bar',
+    data: {
+      labels: labels,
+      datasets: [
+        { label: 'Outbound', data: rows.map(function (a) { return a.outbound || 0; }), backgroundColor: '#1e3a8a' },
+        { label: 'Inbound', data: rows.map(function (a) { return a.inbound || 0; }), backgroundColor: '#f97316' }
+      ]
+    },
+    options: {
+      responsive: true, maintainAspectRatio: false,
+      scales: { x: { stacked: true }, y: { stacked: true, beginAtZero: true } },
+      plugins: { legend: { position: 'bottom' } }
+    }
+  });
+
+  CHARTS.handle = new Chart(el('chartHandle'), {
+    type: 'bar',
+    data: {
+      labels: labels,
+      datasets: [{ label: 'Handle time (min)',
+        data: rows.map(function (a) { return Math.round((a.handleSec || 0) / 60); }),
+        backgroundColor: '#0d9488' }]
+    },
+    options: {
+      responsive: true, maintainAspectRatio: false,
+      scales: { y: { beginAtZero: true } },
+      plugins: { legend: { display: false } }
+    }
+  });
+
+  // daily trend, aggregated across the selected agents
+  var daily = {};
+  rows.forEach(function (a) {
+    Object.keys(a.daily || {}).forEach(function (day) {
+      if (!daily[day]) daily[day] = { in: 0, out: 0 };
+      daily[day].in += a.daily[day].in || 0;
+      daily[day].out += a.daily[day].out || 0;
+    });
+  });
+  var days = Object.keys(daily).sort();
+  CHARTS.trend = new Chart(el('chartTrend'), {
+    type: 'line',
+    data: {
+      labels: days.map(function (d) {
+        var p = d.split('-');
+        return new Date(+p[0], +p[1] - 1, +p[2]).toLocaleDateString('en-US', { month: 'short', day: 'numeric' });
+      }),
+      datasets: [
+        { label: 'Outbound', data: days.map(function (d) { return daily[d].out; }),
+          borderColor: '#1e3a8a', backgroundColor: '#1e3a8a', tension: .3, pointRadius: 2 },
+        { label: 'Inbound', data: days.map(function (d) { return daily[d].in; }),
+          borderColor: '#f97316', backgroundColor: '#f97316', tension: .3, pointRadius: 2 }
+      ]
+    },
+    options: {
+      responsive: true, maintainAspectRatio: false,
+      scales: { y: { beginAtZero: true } },
+      plugins: { legend: { position: 'bottom' } }
+    }
+  });
+}
+
+/* ---- sortable stats table ---- */
+function tableColumns() {
+  var cols = [
+    { key: 'name', label: 'Agent', type: 's' },
+    { key: 'outbound', label: 'Out', type: 'n' },
+    { key: 'inbound', label: 'In', type: 'n' },
+    { key: 'total', label: 'Total', type: 'n' },
+    { key: 'handleSec', label: 'Handle', type: 'n' },
+    { key: 'aht', label: 'Avg/Call', type: 'n' }
+  ];
+  var rows = agentsArr();
+  var anyFirstLoad = rows.some(function (a) { return a.firstLoad !== null && a.firstLoad !== undefined; });
+  if (anyFirstLoad) cols.push({ key: 'firstLoad', label: 'First Load', type: 's' });
+  var anySocial = rows.some(function (a) { return a.socialMedia !== null && a.socialMedia !== undefined; });
+  if (anySocial) cols.push({ key: 'socialMedia', label: 'Social', type: 'n' });
+  MOMENTUM_FIELDS.forEach(function (f) {
+    var present = rows.some(function (a) { return a.cols && a.cols[f] !== undefined && a.cols[f] !== ''; });
+    if (present) cols.push({ key: 'col:' + f, label: SHORT_HEADER[f], type: 's' });
+  });
+  var anyPct = rows.some(function (a) {
+    var pe = parseFloat(a.cols ? a.cols['Points Earned'] : NaN);
+    var pp = parseFloat(a.cols ? a.cols['Points Possible (MTD)'] : NaN);
+    return !isNaN(pe) && !isNaN(pp) && pp > 0;
+  });
+  if (anyPct) cols.push({ key: 'pct', label: '% Ach', type: 'n' });
+  return cols;
+}
+
+function cellValue(a, key) {
+  if (key === 'name') return a.name;
+  if (key === 'total') return (a.outbound !== null && a.outbound !== undefined) ? (a.outbound + a.inbound) : null;
+  if (key === 'aht') {
+    var t = (a.outbound || 0) + (a.inbound || 0);
+    return t ? Math.round((a.handleSec || 0) / t) : null;
+  }
+  if (key === 'pct') {
+    var pe = parseFloat(a.cols ? a.cols['Points Earned'] : NaN);
+    var pp = parseFloat(a.cols ? a.cols['Points Possible (MTD)'] : NaN);
+    return (!isNaN(pe) && !isNaN(pp) && pp > 0) ? Math.round(1000 * pe / pp) / 10 : null;
+  }
+  if (key.indexOf('col:') === 0) {
+    var v = a.cols ? a.cols[key.slice(4)] : undefined;
+    return (v === undefined || v === null || v === '') ? null : String(v);
+  }
+  return (a[key] === undefined || a[key] === null || a[key] === '') ? null : a[key];
+}
+
+function renderTable() {
+  var cols = tableColumns();
+  var rows = agentsArr();
+
+  var thead = '<tr>' + cols.map(function (c) {
+    var arr = (SORT.key === c.key) ? (SORT.dir > 0 ? ' ▲' : ' ▼') : '';
+    return '<th onclick="sortBy(\'' + c.key.replace(/'/g, "\\'") + '\')">' +
+      esc(c.label) + '<span class="arr">' + arr + '</span></th>';
+  }).join('') + '</tr>';
+  el('statsTable').querySelector('thead').innerHTML = thead;
+
+  rows.sort(function (x, y) {
+    var vx = cellValue(x, SORT.key), vy = cellValue(y, SORT.key);
+    if (vx === null) return 1;
+    if (vy === null) return -1;
+    if (typeof vx === 'number' && typeof vy === 'number') return (vx - vy) * SORT.dir;
+    return String(vx).localeCompare(String(vy)) * SORT.dir;
+  });
+
+  var tbody = rows.map(function (a) {
+    return '<tr>' + cols.map(function (c) {
+      var v = cellValue(a, c.key);
+      var disp;
+      if (v === null || v === undefined) disp = '–';
+      else if (c.key === 'handleSec') disp = hms(v);
+      else if (c.key === 'aht') disp = v + 's';
+      else if (c.key === 'pct') disp = v + '%';
+      else if (typeof v === 'number') disp = v.toLocaleString();
+      else disp = esc(v);
+      if (c.key === 'pct' && v !== null) {
+        var cls = v >= 100 ? 'var(--good)' : (v >= 60 ? 'var(--orange)' : 'var(--bad)');
+        disp = '<b style="color:' + cls + '">' + disp + '</b>';
+      }
+      return '<td>' + disp + '</td>';
+    }).join('') + '</tr>';
+  }).join('');
+  el('statsTable').querySelector('tbody').innerHTML = tbody;
+
+  el('tableMeta').textContent =
+    LAST.from + ' → ' + LAST.to + ' · generated ' + LAST.generatedAt +
+    (LAST.cached ? ' · (cached)' : '') + ' · Eastern Time dates';
+}
+
+function sortBy(key) {
+  if (SORT.key === key) { SORT.dir = -SORT.dir; } else { SORT.key = key; SORT.dir = 1; }
+  renderTable();
+}
+
+function exportCsv() {
+  if (!LAST) { toast('Load data first', true); return; }
+  var cols = tableColumns();
+  var rows = agentsArr().slice();
+  rows.sort(function (x, y) { return String(x.name).localeCompare(String(y.name)); });
+  var lines = [cols.map(function (c) { return '"' + c.label + '"'; }).join(',')];
+  rows.forEach(function (a) {
+    lines.push(cols.map(function (c) {
+      var v = cellValue(a, c.key);
+      if (v === null) return '';
+      if (c.key === 'handleSec') return '"' + hms(v) + '"';
+      return '"' + String(v).replace(/"/g, '""') + '"';
+    }).join(','));
+  });
+  var blob = new Blob([lines.join('\n')], { type: 'text/csv' });
+  var a = document.createElement('a');
+  a.href = URL.createObjectURL(blob);
+  a.download = 'qp-agents-' + LAST.from + '_to_' + LAST.to + '.csv';
+  a.click();
+  toast('CSV downloaded');
+}
+
+/* =============================== settings =============================== */
+function loadSettings(cb) {
+  call('apiGetSettings').then(function (cfg) {
+    SETTINGS = cfg;
+    SETTINGS.AGENTS.forEach(function (a) { if (!(a.name in AGENT_SELECTION)) AGENT_SELECTION[a.name] = true; });
+    renderChips();
+    fillSettingsForm();
+    if (cb) cb();
+  }).catch(function (e) {
+    toast('Could not load settings: ' + e.message, true);
+    if (cb) cb();
+  });
+}
+
+function fillSettingsForm() {
+  var c = SETTINGS;
+  el('s_folderId').value = c.PARENT_FOLDER_ID || '';
+  var _em = String(c.NOTIFY_EMAIL || '').split(',');
+  el('s_email').value = (_em[0] || '').trim();
+  el('s_email2').value = (_em[1] || '').trim();
+  el('s_rcEnabled').value = String(!!c.RINGCENTRAL.ENABLED);
+  el('s_rcClientId').value = c.RINGCENTRAL.CLIENT_ID || '';
+  setPw('s_rcSecret', c.RINGCENTRAL.CLIENT_SECRET);
+  setPw('s_rcJwt', c.RINGCENTRAL.JWT);
+  el('s_rcAnswered').value = String(c.RINGCENTRAL.ONLY_COUNT_ANSWERED !== false);
+  el('s_rcSocial').value = c.RINGCENTRAL.SOCIAL_MEDIA_NUMBER || '';
+  el('s_flEnabled').value = String(!!c.FIRST_LOAD_SHEET.ENABLED);
+  el('s_flSs').value = c.FIRST_LOAD_SHEET.SPREADSHEET_ID || '';
+  el('s_flTab').value = c.FIRST_LOAD_SHEET.TAB_NAME || '';
+  el('s_flAgentCol').value = c.FIRST_LOAD_SHEET.AGENT_COLUMN || 'A';
+  el('s_flValCol').value = c.FIRST_LOAD_SHEET.VALUE_COLUMN || 'B';
+  el('s_momMode').value = c.MOMENTUM.MODE || 'off';
+  el('s_momBase').value = c.MOMENTUM.API_BASE || '';
+  setPw('s_momToken', c.MOMENTUM.API_TOKEN);
+  el('s_momSs').value = c.MOMENTUM.SHEET.SPREADSHEET_ID || '';
+  el('s_momTab').value = c.MOMENTUM.SHEET.TAB_NAME || '';
+  el('s_momAgentCol').value = c.MOMENTUM.SHEET.AGENT_COLUMN || 'A';
+  el('s_hdrDate').value = String(c.HEADER.PUT_DATE_IN_HEADER !== false);
+
+  var tb = el('agentRows').querySelector('tbody');
+  tb.innerHTML = '';
+  (c.AGENTS || []).forEach(function (a) { appendAgentRow(a.name, a.rcExtension, a.ghlUserId); });
+
+  var bn = c.BONUS || {};
+  el('s_bnStart').value = bn.START || '';
+  el('s_bnEnd').value = bn.END || '';
+  el('s_bnBiz').value = bn.BUSINESS_NAME || '';
+  el('s_bnGKey').value = bn.GOOGLE_API_KEY || '';
+  el('s_bnTKey').value = bn.TRUSTPILOT_API_KEY || '';
+  var bt = el('bonusRows').querySelector('tbody');
+  bt.innerHTML = '';
+  (bn.PROGRAMS || []).forEach(function (p) {
+    addBonusRow(p.name || '', p.amount || '', p.type || 'outbound');
+  });
+  fillReviewRows(c);
+
+  el('s_momLoc').value = c.MOMENTUM.LOCATION_ID || '';
+  var pt = el('pipeMapRows').querySelector('tbody');
+  pt.innerHTML = '';
+  Object.keys(c.MOMENTUM.PIPELINE_MAP || {}).forEach(function (col) {
+    var e = c.MOMENTUM.PIPELINE_MAP[col] || {};
+    addPipeMapRow(col, e.pipeline || '', e.stage || '', e.status || '', e.window || 'all');
+  });
+}
+
+function setPw(id, masked) {
+  var i = el(id);
+  i.value = '';
+  i.placeholder = masked ? '•••••• saved — leave blank to keep' : 'not set yet';
+  i.dataset.masked = masked ? '1' : '';
+}
+function getPw(id) {
+  var i = el(id);
+  var v = i.value.trim();
+  if (!v) return i.dataset.masked ? '__SET__' : '';
+  return v;
+}
+
+function appendAgentRow(name, ext, ghl) {
+  var tb = el('agentRows').querySelector('tbody');
+  var tr = document.createElement('tr');
+  tr.innerHTML =
+    '<td><input type="text" class="a-name" value="' + esc(name) + '" placeholder="e.g. Daisy May"></td>' +
+    '<td><input type="text" class="a-ext" value="' + esc(ext) + '" placeholder="101"></td>' +
+    '<td><input type="text" class="a-ghl" value="' + esc(ghl) + '" placeholder="(API mode only)"></td>' +
+    '<td><button class="icon-btn" title="Remove">✕</button></td>';
+  tr.querySelector('button').onclick = function () { tr.remove(); };
+  tb.appendChild(tr);
+}
+function addAgentRow(name, ext, ghl) { appendAgentRow(name, ext, ghl); }
+
+function addPipeMapRow(col, pipeline, stage, status, win) {
+  var tb = el('pipeMapRows').querySelector('tbody');
+  var tr = document.createElement('tr');
+  var cols = ['Term Sheets', 'Lead/Ins Quotes', 'Premium Finance Quotes', 'Policies Bound', 'Premium Written'];
+  var colSel = '<select class="p-col" style="width:100%">' + cols.map(function (o) {
+    return '<option' + (o === col ? ' selected' : '') + '>' + o + '</option>';
+  }).join('') + '</select>';
+  var stOpts = ['', 'open', 'won', 'lost', 'abandoned'];
+  var stSel = '<select class="p-status" style="width:100%">' + stOpts.map(function (o) {
+    return '<option value="' + o + '"' + (o === status ? ' selected' : '') + '>' + (o === '' ? 'any' : o) + '</option>';
+  }).join('') + '</select>';
+  var wOpts = [['all', 'whole board'], ['month', 'this month']];
+  var wSel = '<select class="p-window" style="width:100%">' + wOpts.map(function (a) {
+    return '<option value="' + a[0] + '"' + (a[0] === win ? ' selected' : '') + '>' + a[1] + '</option>';
+  }).join('') + '</select>';
+  tr.innerHTML =
+    '<td>' + colSel + '</td>' +
+    '<td><input type="text" class="p-pipe" value="' + esc(pipeline) + '" placeholder="e.g. Factoring" style="width:100%"></td>' +
+    '<td><input type="text" class="p-stage" value="' + esc(stage) + '" placeholder="e.g. Follow Up" style="width:100%"></td>' +
+    '<td>' + stSel + '</td>' +
+    '<td>' + wSel + '</td>' +
+    '<td><button class="icon-btn" title="Remove">✕</button></td>';
+  tr.querySelector('button').onclick = function () { tr.remove(); };
+  tb.appendChild(tr);
+}
+
+var BONUS_METRICS = [
+  ['outbound',        'Outbound calls (RingCentral)'],
+  ['handleTime',      'Total handle time (RingCentral)'],
+  ['termSheets',      'Term sheets (Momentum)'],
+  ['firstLoad',       'First Load Factored (sheet)'],
+  ['leadIns',         'Lead/Ins quotes (Momentum)'],
+  ['policies',        'Policies bound (Momentum)'],
+  ['premium',         'Premium written (Momentum)'],
+  ['doubleIncentive', 'Double incentive - insurance bound in KY/TN/TX (Momentum)'],
+  ['factoringWon',    'Factoring deals won (Momentum)'],
+  ['reviewsGoogle',     'Reviews - Google/Video (typed below)'],
+  ['reviewsTrustpilot', 'Reviews - Trustpilot (typed below)'],
+  ['reviewsBbbFb',      'Reviews - BBB/Facebook (typed below)']
+];
+
+function addBonusRow(name, amount, type) {
+  var tb = el('bonusRows').querySelector('tbody');
+  var tr = document.createElement('tr');
+  var sel = '<select class="b-type" style="width:100%">' + BONUS_METRICS.map(function (m) {
+    return '<option value="' + m[0] + '"' + (m[0] === type ? ' selected' : '') + '>' + m[1] + '</option>';
+  }).join('') + '</select>';
+  tr.innerHTML =
+    '<td><input type="text" class="b-name" value="' + esc(name) + '" placeholder="e.g. Highest Outbound Dial Count" style="width:100%"></td>' +
+    '<td><input type="text" class="b-amt" value="' + esc(amount) + '" placeholder="$200" style="width:70px"></td>' +
+    '<td>' + sel + '</td>' +
+    '<td><button class="icon-btn" title="Remove">X</button></td>';
+  tr.querySelector('button').onclick = function () { tr.remove(); };
+  tb.appendChild(tr);
+}
+
+function fillReviewRows(c) {
+  var tb = el('reviewRows').querySelector('tbody');
+  tb.innerHTML = '';
+  var rv = (c.BONUS && c.BONUS.REVIEWS) || {};
+  (c.AGENTS || []).forEach(function (a) {
+    var tr = document.createElement('tr');
+    tr.innerHTML =
+      '<td class="r-agent">' + esc(a.name) + '</td>' +
+      '<td><input type="number" min="0" class="r-google" value="' + (rv.google && rv.google[a.name] || 0) + '" style="width:70px"></td>' +
+      '<td><input type="number" min="0" class="r-tp" value="' + (rv.trustpilot && rv.trustpilot[a.name] || 0) + '" style="width:70px"></td>' +
+      '<td><input type="number" min="0" class="r-bbb" value="' + (rv.bbbfb && rv.bbbfb[a.name] || 0) + '" style="width:70px"></td>';
+    tb.appendChild(tr);
+  });
+}
+
+function collectSettings() {
+  var agents = [];
+  el('agentRows').querySelectorAll('tbody tr').forEach(function (tr) {
+    var name = tr.querySelector('.a-name').value.trim();
+    if (!name) return;
+    agents.push({
+      name: name,
+      rcExtension: tr.querySelector('.a-ext').value.trim(),
+      ghlUserId: tr.querySelector('.a-ghl').value.trim()
+    });
+  });
+  var pipeMap = {};
+  el('pipeMapRows').querySelectorAll('tbody tr').forEach(function (tr) {
+    var col = tr.querySelector('.p-col').value;
+    var pipe = tr.querySelector('.p-pipe').value.trim();
+    if (!col || !pipe) return;
+    pipeMap[col] = {
+      pipeline: pipe,
+      stage: tr.querySelector('.p-stage').value.trim(),
+      status: tr.querySelector('.p-status').value,
+      window: tr.querySelector('.p-window').value
+    };
+  });
+  var BONUS = (function () {
+    var programs = [];
+    el('bonusRows').querySelectorAll('tbody tr').forEach(function (tr) {
+      var name = tr.querySelector('.b-name').value.trim();
+      if (!name) return;
+      programs.push({
+        name: name,
+        amount: tr.querySelector('.b-amt').value.trim(),
+        type: tr.querySelector('.b-type').value
+      });
+    });
+    var reviews = { google: {}, trustpilot: {}, bbbfb: {} };
+    el('reviewRows').querySelectorAll('tbody tr').forEach(function (tr) {
+      var an = tr.querySelector('.r-agent').textContent.trim();
+      if (!an) return;
+      reviews.google[an] = Number(tr.querySelector('.r-google').value) || 0;
+      reviews.trustpilot[an] = Number(tr.querySelector('.r-tp').value) || 0;
+      reviews.bbbfb[an] = Number(tr.querySelector('.r-bbb').value) || 0;
+    });
+    return {
+      START: el('s_bnStart').value,
+      END: el('s_bnEnd').value,
+      BUSINESS_NAME: el('s_bnBiz').value.trim(),
+      GOOGLE_API_KEY: el('s_bnGKey').value.trim(),
+      TRUSTPILOT_API_KEY: el('s_bnTKey').value.trim(),
+      PROGRAMS: programs,
+      REVIEWS: reviews
+    };
+  })();
+  return {
+    BONUS: BONUS,
+    PARENT_FOLDER_ID: el('s_folderId').value.trim(),
+    NOTIFY_EMAIL: [el('s_email').value.trim(), el('s_email2').value.trim()].filter(Boolean).join(','),
+    AGENTS: agents,
+    RINGCENTRAL: {
+      ENABLED: el('s_rcEnabled').value === 'true',
+      SERVER: (SETTINGS && SETTINGS.RINGCENTRAL.SERVER) || 'https://platform.ringcentral.com',
+      CLIENT_ID: el('s_rcClientId').value.trim(),
+      CLIENT_SECRET: getPw('s_rcSecret'),
+      JWT: getPw('s_rcJwt'),
+      ONLY_COUNT_ANSWERED: el('s_rcAnswered').value === 'true',
+      SOCIAL_MEDIA_NUMBER: el('s_rcSocial').value.trim()
+    },
+    FIRST_LOAD_SHEET: {
+      ENABLED: el('s_flEnabled').value === 'true',
+      SPREADSHEET_ID: el('s_flSs').value.trim(),
+      TAB_NAME: el('s_flTab').value.trim(),
+      AGENT_COLUMN: el('s_flAgentCol').value.trim().toUpperCase() || 'A',
+      VALUE_COLUMN: el('s_flValCol').value.trim().toUpperCase() || 'B'
+    },
+    MOMENTUM: {
+      MODE: el('s_momMode').value,
+      API_BASE: el('s_momBase').value.trim() || 'https://services.leadconnectorhq.com',
+      API_TOKEN: getPw('s_momToken'),
+      LOCATION_ID: el('s_momLoc').value.trim(),
+      PIPELINE_MAP: pipeMap,
+      SHEET: {
+        SPREADSHEET_ID: el('s_momSs').value.trim(),
+        TAB_NAME: el('s_momTab').value.trim() || 'Momentum',
+        AGENT_COLUMN: el('s_momAgentCol').value.trim().toUpperCase() || 'A'
+      }
+    },
+    HEADER: { PUT_DATE_IN_HEADER: el('s_hdrDate').value === 'true' }
+  };
+}
+
+function saveSettings() {
+  busy('btnSave', true, '⏳ Saving…');
+  el('saveWarnings').innerHTML = '';
+  call('apiSaveSettings', collectSettings()).then(function (res) {
+    busy('btnSave', false);
+    if (!res.ok) { toast('Save failed: ' + (res.error || 'unknown'), true); return; }
+    var html = '';
+    (res.warnings || []).forEach(function (w) {
+      html += '<div class="note warn">⚠️ ' + esc(w) + '</div>';
+    });
+    el('saveWarnings').innerHTML = html;
+    toast(res.warnings && res.warnings.length ? 'Saved (with warnings)' : '✅ Settings saved');
+    loadSettings(null);
+  }).catch(function (e) {
+    busy('btnSave', false);
+    toast('Save failed: ' + e.message, true);
+  });
+}
+
+/* =============================== meeting doc =============================== */
+function runNow() {
+  busy('btnRun', true, '⏳ Running (10–30 s)…');
+  el('runLog').classList.remove('hidden');
+  el('runLog').textContent = 'Running… creating folder, copying doc, pulling data.';
+  call('apiRunMeetingPack', el('runDate').value).then(function (res) {
+    busy('btnRun', false);
+    var out = (res.ok ? '✅ DONE: ' + res.docName : '❌ FAILED') + '\n\n';
+    out += (res.lines || []).join('\n');
+    if (res.problems && res.problems.length) {
+      out += '\n\nNEEDS ATTENTION:\n - ' + res.problems.join('\n - ');
+    }
+    if (res.link) out += '\n\nDoc: ' + res.link;
+    el('runLog').textContent = out;
+    toast(res.ok ? 'Meeting doc ready' : 'Run failed — see log', !res.ok);
+  }).catch(function (e) {
+    busy('btnRun', false);
+    el('runLog').textContent = 'ERROR: ' + e.message;
+    toast('Run failed: ' + e.message, true);
+  });
+}
+
+function loadSchedule() {
+  call('apiGetSchedule').then(function (s) {
+    renderSchedule(s);
+  }).catch(function () {});
+}
+function renderSchedule(s) {
+  el('schedStatus').innerHTML = s.installed
+    ? '✅ Installed — runs Mon / Wed / Fri at 5:00–5:15 AM ET (2 hours before your 7 AM deadline).'
+    : '❌ Not installed — the automation only runs when you click "Run now".';
+}
+function installSched() {
+  call('apiInstallSchedule').then(function (s) { renderSchedule(s); toast('Schedule installed'); });
+}
+function removeSched() {
+  call('apiRemoveSchedule').then(function (s) { renderSchedule(s); toast('Schedule removed'); });
+}
+</script>
+<script type="module" src="https://static.cloudflareinsights.com/beacon.min.js/v31edd6df95cf4e85bb4c19e7a9bdbcba1788362987495" integrity="sha512-iIg7k2xntmwu6/uSb5tpc/hySgZc4eoL31yB29W6tJFo2akwjPWcEqnCEdJvGexCL0KEQwVYv5BlowfhVz26hg==" data-cf-beacon='{"version":"2024.11.0","token":"1954b47c125f43f8b4338b3c4f804e4f","spa":2}' crossorigin="anonymous"></script>
+</body>
+</html>
