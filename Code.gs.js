@@ -28,6 +28,12 @@
  *   Incentive counts insurance bound in KY/TN/TX — state read from the
  *   deal's contact address. The bonus fill can never break the main doc.
  *
+ * v2.14: Lead/Ins Quotes counts the quote documents actually attached to
+ *   each CRM lead (including multi-file custom fields and contact documents),
+ *   instead of treating carrier names found in the API payload as quotes.
+ *   A lead counts once when it has one or more quote files; every attached
+ *   quote file counts separately (for example, 4 leads / 8 quotes).
+ *
  * v2.12.6: user's full Queue Reporting screenshot settles the rule — each
  *   queue call has exactly ONE owner: Mark 1 (answered 8:27), Daisy 1
  *   (answered 27s), Carol Fields 1 (the MISSED Sep 14 call — Carol is not
@@ -94,11 +100,10 @@
  *     CRM), plus an optional STATUS filter and count window:
  *       Term Sheets     <- pipeline "Factoring", stage "Follow Up"
  *       Lead/Ins Quotes <- pipeline "Insurance Quote Needed", stage
- *                          "Follow Up" — counts leads and scans for carrier
- *                          quotes (Progressive, Geico, Canal, Cover Badger,
- *                          Cover Whale, Dynamic... each counts separately);
- *                          ONLY leads that have a quote on them count
- *                          (confirmed rule — no quote, no count)
+ *                          "Follow Up" — counts each lead once when it has
+ *                          one or more attached quote documents; every file
+ *                          counts as one quote (carrier-name detection is
+ *                          retained only for old records without files).
  *       Policies Bound  <- pipeline "Insurance Quote Needed", stage "Closed",
  *                          status Won (this month)
  *       Premium Written <- same as Policies Bound, but sums the opportunity
@@ -1567,11 +1572,21 @@ function fetchMomentumApi_(fromIso, toIso, data, summary, forceWindow) {
         usersRes.err.substring(0, 120) + '). Attribution may be incomplete — check the skipped-owner list.');
     }
 
+    // Documents & Contracts are stored at the location level rather than
+    // inside the opportunity search response. Read them once and associate
+    // quote-named documents with their contact IDs/names below. This is a
+    // best-effort source; custom-field uploads remain the primary source.
+    const quoteDocIndex = Object.keys(map).indexOf('Lead/Ins Quotes') > -1
+      ? ghlGetQuoteDocumentIndex_(m, locationId, summary)
+      : { byId: {}, byEmail: {}, byName: {} };
+
     // ---- apply the mapping ----
     const monthStartIso = fromIso || null;
     const counts = {};
     let unattributed = 0, anyQuoteInfo = false, noQuoteSkipped = 0;
-  const unknownIds = {};
+    let quoteDocumentLeads = 0, quoteDocumentCount = 0, contactDocumentsRead = 0;
+    const contactCache = {};
+    const unknownIds = {};
     Object.keys(map).forEach(function (col) {
       const cfg = map[col];
       if (!cfg || !cfg.pipeline) return;
@@ -1604,14 +1619,28 @@ function fetchMomentumApi_(fromIso, toIso, data, summary, forceWindow) {
         if (col === 'Premium Written') {
           c[col] = (c[col] || 0) + (Number(o.monetaryValue || o.monetary_value) || 0);
         } else if (col === 'Lead/Ins Quotes') {
-          // confirmed rule: only leads that HAVE carrier quotes on them
-          // count; each carrier found = one quote ("3/5" = 3 leads/5 quotes)
-          const q = ghlCountCarrierQuotes_(o, m.QUOTE_CARRIERS);
+          // A CRM lead is one opportunity. A quote is one document attached
+          // to that lead, not one carrier name in the opportunity text. The
+          // documents can be stored in a multi-file custom field on either
+          // the opportunity or its contact. Read the opportunity first, then
+          // the contact when the search response did not include files. Keep
+          // the carrier-name check as a backwards-compatible fallback for
+          // older records that predate file attachments.
+          let quoteResult = ghlQuoteDocumentsForOpportunity_(
+            o, m.QUOTE_CARRIERS, m, locationId, contactCache, quoteDocIndex);
+          if (quoteResult.contactRead) contactDocumentsRead++;
+          const q = quoteResult.documents || quoteResult.carrierQuotes || 0;
+          if (quoteResult.documents > 0) {
+            quoteDocumentLeads++;
+            quoteDocumentCount += quoteResult.documents;
+            anyQuoteInfo = true;
+          } else if (quoteResult.carrierQuotes > 0) {
+            anyQuoteInfo = true;
+          }
           if (q > 0) {
             if (!c[col]) c[col] = { leads: 0, quotes: 0 };
             c[col].leads++;
             c[col].quotes += q;
-            anyQuoteInfo = true;
           } else {
             noQuoteSkipped++;
           }
@@ -1670,6 +1699,11 @@ function fetchMomentumApi_(fromIso, toIso, data, summary, forceWindow) {
       return cc + ': ' + colTotals[cc];
     });
     summary.lines.push('Momentum totals: ' + (totParts.join(' | ') || 'nothing counted') + '.');
+    if (quoteDocumentLeads || quoteDocumentCount || contactDocumentsRead) {
+      summary.lines.push('Momentum quote documents: ' + quoteDocumentLeads + ' lead(s) / ' +
+        quoteDocumentCount + ' attached quote document(s)' +
+        (contactDocumentsRead ? ' (' + contactDocumentsRead + ' contact record(s) checked).' : '.'));
+    }
     if (unattributed) {
       const idList = Object.keys(unknownIds).map(function (id) {
         return id + ' (' + unknownIds[id] + ' deal' + (unknownIds[id] > 1 ? 's' : '') +
@@ -1681,12 +1715,11 @@ function fetchMomentumApi_(fromIso, toIso, data, summary, forceWindow) {
     }
     if (noQuoteSkipped) {
       summary.lines.push('Momentum: ' + noQuoteSkipped + ' Follow-Up lead(s) NOT counted in Lead/Ins Quotes ' +
-        '— no carrier quote (Progressive, Geico, etc.) found on them.');
+        '— no quote document or legacy carrier quote was found on them.');
     }
     if (!anyQuoteInfo) {
-      summary.lines.push('Momentum: carrier/quote details were not found on the opportunities (checked names + ' +
-        'custom fields). Run listMomentumStages (toolbox) and send the output so quote counting can be ' +
-        'wired to the exact field.');
+      summary.lines.push('Momentum: quote documents/carrier details were not found on the opportunities or contacts. ' +
+        'Run listMomentumStages (toolbox) and send the output so quote counting can be wired to the exact field.');
     }
 
     // ---- cross-check: factoring deals WON this month (compare with the
@@ -1819,7 +1852,9 @@ function ghlResolveLocationId_(m) {
 }
 
 // Did this opportunity mention any quoted carrier (Progressive, Geico, ...)?
-// Counts each carrier once per opportunity (checks name + custom fields).
+// This is retained only as a fallback for old records that have no file
+// metadata. It is deliberately not the primary quote counter: one carrier
+// name is not necessarily one attached quote document.
 function ghlCountCarrierQuotes_(o, carriers) {
   if (!carriers || !carriers.length || !o) return 0;
   let text = String(o.name || '');
@@ -1836,6 +1871,297 @@ function ghlCountCarrierQuotes_(o, carriers) {
     if (text.toLowerCase().indexOf(String(c).toLowerCase()) > -1) n++;
   });
   return n;
+}
+
+/*
+ * A Lead/Ins Quote is represented in Momentum by an uploaded file. Depending
+ * on how the file was added, GHL returns it in one of these shapes:
+ *
+ *   { customFields: [{ field_value: [{ url, meta: { originalname, ... } }] }] }
+ *   { attachments: [{ url, fileName: ... }] }
+ *   contact.customFields[...]       // contact-level document field
+ *
+ * The opportunity search response does not always embed the contact. When it
+ * does not contain a file, the caller fetches the contact by contactId. The
+ * returned keys let us de-duplicate the outer file object and its nested
+ * meta.url (otherwise every upload would be counted twice).
+ */
+function ghlQuoteDocumentsForOpportunity_(o, carriers, m, locationId, contactCache, quoteDocIndex) {
+  const opportunityFiles = ghlQuoteFileKeys_(o);
+  if (opportunityFiles.count > 0) {
+    return { documents: opportunityFiles.count, carrierQuotes: 0, contactRead: false };
+  }
+
+  let contact = null;
+  let contactRead = false;
+  const contactId = o && (o.contactId || o.contact_id || o.contactID);
+  if (contactId && m && m.API_TOKEN) {
+    const cacheHasId = Object.prototype.hasOwnProperty.call(contactCache || {}, contactId);
+    if (cacheHasId) {
+      contact = contactCache[contactId];
+    } else {
+      contactRead = true;
+      contact = null;
+      try {
+        const resp = ghlGet_(m, '/contacts/' + encodeURIComponent(contactId), '2021-07-28', {});
+        if (resp.getResponseCode() === 200) {
+          const body = JSON.parse(resp.getContentText());
+          contact = body.contact || body;
+        }
+      } catch (e) { /* carrier fallback below; contact lookup is best effort */ }
+      if (contactCache) contactCache[contactId] = contact;
+    }
+  }
+
+  const contactFiles = ghlQuoteFileKeys_(contact);
+  if (contactFiles.count > 0) {
+    return { documents: contactFiles.count, carrierQuotes: 0, contactRead: contactRead };
+  }
+
+  // Documents uploaded/sent from the CRM's Documents tab are not exposed by
+  // GET /contacts/:id in every account. The location-level Documents &
+  // Contracts index fills that gap when the document is linked to this lead.
+  const linkedDocuments = ghlCountLinkedQuoteDocuments_(o, contact, quoteDocIndex);
+  if (linkedDocuments > 0) {
+    return { documents: linkedDocuments, carrierQuotes: 0, contactRead: contactRead };
+  }
+
+  // Old CRM records may only contain carrier names such as "Progressive"
+  // and have no uploaded-file metadata. Preserve their previous behavior.
+  const fallbackObject = {
+    name: o && o.name,
+    customFields: (o && (o.customFields || o.custom_fields)) || [],
+    relations: (o && o.relations) || [],
+    contact: contact || (o && o.contact) || {}
+  };
+  return {
+    documents: 0,
+    carrierQuotes: ghlCountCarrierQuotes_(fallbackObject, carriers),
+    contactRead: contactRead
+  };
+}
+
+// Return one key per non-deleted uploaded file found in an opportunity or
+// contact payload. GHL file-upload custom fields use field_value arrays; the
+// other collection names cover the attachment/document shapes used by older
+// Momentum versions and by API integrations.
+function ghlQuoteFileKeys_(obj) {
+  const keys = {};
+  if (!obj || typeof obj !== 'object') return { count: 0, keys: [] };
+
+  const fileCollections = [
+    'customFields', 'custom_fields', 'attachments', 'attachment',
+    'documents', 'document', 'files', 'fileAttachments', 'file_attachments',
+    'uploadedFiles', 'uploaded_files'
+  ];
+
+  const addFile = function (v, hint) {
+    if (v === null || v === undefined) return;
+    if (typeof v === 'string') {
+      const s = v.trim();
+      // A URL stored directly in a file-upload custom field. Do not count
+      // ordinary text such as a carrier name as a document.
+      if (!/^https?:\/\//i.test(s) && !/\.(pdf|docx?|xlsx?|csv|jpe?g|png|gif|zip|txt)(?:[?#]|$)/i.test(s)) return;
+      const key = 'url:' + s;
+      keys[key] = true;
+      return;
+    }
+    if (typeof v !== 'object' || v.deleted === true) return;
+
+    const meta = v.meta || v.metadata || {};
+    const url = v.url || v.fileUrl || v.file_url || v.downloadUrl || v.download_url ||
+      v.href || meta.url || meta.fileUrl || meta.file_url || '';
+    const name = v.originalname || v.originalName || v.fileName || v.filename ||
+      v.file_name || v.name || meta.originalname || meta.originalName ||
+      meta.fileName || meta.filename || meta.file_name || '';
+    const mime = v.mimetype || v.mimeType || v.mime_type || meta.mimetype ||
+      meta.mimeType || meta.mime_type || '';
+    const size = v.size || meta.size;
+    const fileish = url && (name || mime || size !== undefined || v.meta ||
+      v.metadata || /\.(pdf|docx?|xlsx?|csv|jpe?g|png|gif|zip|txt)(?:[?#]|$)/i.test(String(url)));
+    if (!fileish) return;
+
+    // File uploads from GHL have a stable URL. For integrations that omit
+    // the URL, retain a useful de-duplication key from name + size + hint.
+    const key = url
+      ? 'url:' + String(url)
+      : 'file:' + String(name || 'unknown') + '|' + String(size || '') + '|' + String(hint || '');
+    keys[key] = true;
+  };
+
+  const scan = function (v, hint, allowDirectString) {
+    if (v === null || v === undefined) return;
+    if (typeof v === 'string') {
+      if (allowDirectString) addFile(v, hint);
+      return;
+    }
+    if (Array.isArray(v)) {
+      v.forEach(function (item) { scan(item, hint, allowDirectString); });
+      return;
+    }
+    if (typeof v !== 'object' || v.deleted === true) return;
+
+    // Count the outer file object first. Its meta object is scanned below,
+    // but the URL key prevents the nested copy from being counted again.
+    addFile(v, hint);
+    Object.keys(v).forEach(function (k) {
+      const child = v[k];
+      const childHint = String(hint || '') + ' ' + k;
+      // Only strings under a file-oriented collection are URLs/files. This
+      // prevents names, IDs and arbitrary custom-field text from counting.
+      if (typeof child === 'string') {
+        if (allowDirectString && /file|url|document|attachment|upload|value/i.test(k)) {
+          addFile(child, childHint);
+        }
+      } else {
+        scan(child, childHint, allowDirectString || /file|url|document|attachment|upload|value/i.test(k));
+      }
+    });
+  };
+
+  const scanHolder = function (holder, prefix) {
+    if (!holder || typeof holder !== 'object') return;
+    fileCollections.forEach(function (field) {
+      if (holder[field] !== undefined && holder[field] !== null) {
+        scan(holder[field], String(prefix || '') + field, true);
+      }
+    });
+  };
+  scanHolder(obj, '');
+  // Some API responses embed the contact while omitting contactId. Include
+  // its file collections too; URL de-duplication keeps the result stable.
+  scanHolder(obj.contact, 'contact.');
+  return { count: Object.keys(keys).length, keys: Object.keys(keys) };
+}
+
+// Load quote-named records from HighLevel's location-level Documents &
+// Contracts endpoint. Documents are indexed by every contact reference the
+// API gives us because accounts differ on whether the reference is in links,
+// recipients, or a top-level contactId.
+function ghlGetQuoteDocumentIndex_(m, locationId, summary) {
+  const index = { byId: {}, byEmail: {}, byName: {}, total: 0 };
+  if (!m || !m.API_TOKEN || !locationId) return index;
+  const seen = {};
+  const add = function (bucket, key, doc) {
+    const k = String(key || '').trim();
+    if (!k) return;
+    if (!bucket[k]) bucket[k] = [];
+    const docKey = String(doc._id || doc.documentId || doc.id || 'doc-' + index.total);
+    if (!bucket[k].some(function (d) { return String(d._id || d.documentId || d.id) === docKey; })) {
+      bucket[k].push(doc);
+    }
+  };
+  const addName = function (v, doc) {
+    if (v === null || v === undefined) return;
+    const n = normalizeName_(v);
+    if (n) add(index.byName, n, doc);
+  };
+  const addId = function (v, doc) {
+    if (v !== null && v !== undefined && String(v).trim()) add(index.byId, String(v), doc);
+  };
+  const addEmail = function (v, doc) {
+    if (v !== null && v !== undefined && String(v).trim()) add(index.byEmail, String(v).toLowerCase().trim(), doc);
+  };
+
+  for (let page = 0; page < 20; page++) {
+    let resp;
+    try {
+      resp = ghlGet_(m, '/proposals/document', 'v3', {
+        locationId: locationId, limit: 100, skip: page * 100
+      });
+    } catch (e) {
+      if (summary) summary.problems.push('Momentum quote Documents API failed: ' + String(e));
+      break;
+    }
+    if (resp.getResponseCode() !== 200) {
+      if (summary) summary.problems.push('Momentum quote Documents API failed — HTTP ' +
+        resp.getResponseCode() + ' — ' + ghlErrText_(resp));
+      break;
+    }
+    let body;
+    try { body = JSON.parse(resp.getContentText()); } catch (eJ) { break; }
+    const docs = body.documents || [];
+    docs.forEach(function (doc) {
+      if (!doc || doc.deleted === true) return;
+      const docText = [doc.name, doc.title, doc.subject, doc.type, doc.templateName]
+        .filter(Boolean).join(' ');
+      // Proposals are the CRM's quote-document type. Names also catch PDF/
+      // quote records stored as a generic document.
+      const isQuote = String(doc.type || '').toLowerCase() === 'proposal' ||
+        /quote|insurance|carrier|progressive|geico|canal|cover\s*(badger|whale)|dynamic/i.test(docText);
+      if (!isQuote) return;
+      const docKey = String(doc._id || doc.documentId || doc.id || '');
+      if (docKey && !seen[docKey]) { seen[docKey] = true; index.total++; }
+
+      addId(doc.contactId || doc.contact_id, doc);
+      addId(doc.opportunityId || doc.opportunity_id || (doc.opportunity && doc.opportunity.id), doc);
+      addName(doc.contactName || doc.contact_name, doc);
+      addEmail(doc.email || doc.contactEmail || doc.contact_email, doc);
+      (doc.recipients || []).forEach(function (r) {
+        addId(r.contactId || r.contact_id, doc);
+        // Some accounts use recipients[].id as the contact reference; it is
+        // harmless to index it and makes those accounts resolve correctly.
+        addId(r.id, doc);
+        addEmail(r.email, doc);
+        addName(r.contactName, doc);
+        addName([r.firstName, r.lastName].filter(Boolean).join(' '), doc);
+      });
+      (doc.links || []).forEach(function (link) {
+        if (!link) return;
+        if ((link.entityType && String(link.entityType).toLowerCase() !== 'contacts') ||
+            (link.entityName && String(link.entityName).toLowerCase() !== 'contacts')) return;
+        addId(link.contactId || link.contact_id || link.referenceId, doc);
+        addName(link.contactName, doc);
+        addEmail(link.email, doc);
+      });
+      (doc.fillableFields || []).forEach(function (field) {
+        if (field && String(field.entityType || '').toLowerCase() === 'contacts') {
+          addId(field.contactId || field.contact_id || field.id, doc);
+          if (field.value && /name/i.test(String(field.fieldId || ''))) addName(field.value, doc);
+        }
+      });
+    });
+    if (docs.length < 100 || (body.total !== undefined && page * 100 + docs.length >= Number(body.total))) break;
+    Utilities.sleep(200);
+  }
+  if (summary && index.total) {
+    summary.lines.push('Momentum Documents API: indexed ' + index.total + ' quote/proposal document(s).');
+  }
+  return index;
+}
+
+function ghlCountLinkedQuoteDocuments_(o, contact, index) {
+  if (!index) return 0;
+  const matched = {};
+  const match = function (bucket, key) {
+    if (!bucket || !key) return;
+    (bucket[key] || []).forEach(function (doc) {
+      const id = String(doc._id || doc.documentId || doc.id || JSON.stringify(doc));
+      matched[id] = true;
+    });
+  };
+  const idValues = [
+    o && (o.contactId || o.contact_id || o.contactID),
+    o && o.id,
+    contact && (contact.id || contact.contactId)
+  ];
+  idValues.forEach(function (v) { if (v) match(index.byId, String(v)); });
+
+  const emailValues = [
+    o && (o.email || o.contactEmail || o.contact_email),
+    contact && (contact.email || contact.emailAddress)
+  ];
+  emailValues.forEach(function (v) { if (v) match(index.byEmail, String(v).toLowerCase().trim()); });
+
+  const names = [];
+  const addName = function (v) { if (v) names.push(normalizeName_(v)); };
+  addName(o && (o.contactName || o.contact_name));
+  if (contact) {
+    addName(contact.name);
+    addName([contact.firstName, contact.lastName].filter(Boolean).join(' '));
+  }
+  names.forEach(function (n) { if (n) match(index.byName, n); });
+  return Object.keys(matched).length;
 }
 
 // Was this opportunity won/changed in the current month? (uses the first
