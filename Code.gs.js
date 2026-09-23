@@ -1,3 +1,4 @@
+// v2.14.1 — safe Momentum refresh, explicit quote failures, reconciled totals.
 /*******************************************************************************
  * QP TRUCKING SOLUTIONS — AGENT TRAINING MEETING AUTOMATION — ALL-IN-ONE CODE
  * Paste this ENTIRE file into the Apps Script editor as "Code.gs".
@@ -320,6 +321,7 @@ const DEFAULT_CONFIG = {
       'Policies Bound':  { pipeline: 'Insurance Quote Needed', stage: 'Closed sale', status: 'won', window: 'month' },
       'Premium Written': { pipeline: 'Insurance Quote Needed', stage: 'Closed sale', status: 'won', window: 'month' }
     },
+    LEGACY_CARRIER_QUOTES: false, // opt in only if carrier mentions are your agreed quote metric
     QUOTE_CARRIERS: ['Progressive', 'Geico', 'Canal', 'Cover Badger', 'Cover Whale', 'Dynamic'],
     STAGE_TO_COLUMN: {},            // legacy, unused
     SHEET: {
@@ -1541,19 +1543,22 @@ function fetchMomentumApi_(fromIso, toIso, data, summary, forceWindow) {
       const stageIds = {};
       (p.stages || []).forEach(function (s) { stageIds[ghlNorm_(s.name)] = s.id; });
       const opps = [];
+      let complete = false;
       for (let page = 1; page <= 10; page++) {
         const oResp = ghlGet_(m, '/opportunities/search', 'v3',
           { locationId: locationId, pipelineId: p.id, status: 'all', limit: 100, page: page });
         if (oResp.getResponseCode() !== 200) {
           summary.problems.push('Momentum: opportunities for pipeline "' + p.name + '" failed — HTTP ' +
             oResp.getResponseCode() + ' — ' + ghlErrText_(oResp));
-          break;
+          return; // discard this pipeline; never publish a partial fetch
         }
-        const list = JSON.parse(oResp.getContentText()).opportunities || [];
+        const list = JSON.parse(oResp.getContentText()).opportunities;
+        if (!Array.isArray(list)) throw new Error('Momentum: invalid opportunities response');
         opps.push.apply(opps, list);
-        if (list.length < 100) break;
+        if (list.length < 100) { complete = true; break; }
         Utilities.sleep(400);
       }
+      if (!complete) { summary.problems.push('Momentum: pagination limit reached for ' + pn + '; cells preserved.'); return; }
       oppsByPipeline[pn] = { pipeline: p, stages: stageIds, opps: opps };
     });
 
@@ -1583,6 +1588,7 @@ function fetchMomentumApi_(fromIso, toIso, data, summary, forceWindow) {
     // ---- apply the mapping ----
     const monthStartIso = fromIso || null;
     const counts = {};
+    const validColumns = {};
     let unattributed = 0, anyQuoteInfo = false, noQuoteSkipped = 0;
     let quoteDocumentLeads = 0, quoteDocumentCount = 0, contactDocumentsRead = 0;
     const contactCache = {};
@@ -1598,10 +1604,11 @@ function fetchMomentumApi_(fromIso, toIso, data, summary, forceWindow) {
           '". Stages there: ' + (entry.pipeline.stages || []).map(function (s) { return s.name; }).join(', '));
         return;
       }
+      validColumns[col] = true;
       entry.opps.forEach(function (o) {
         if (stageId && (o.pipelineStageId || o.pipeline_stage_id) !== stageId) return;
         if (cfg.status && String(o.status || '').toLowerCase() !== String(cfg.status).toLowerCase()) return;
-        if ((cfg.window === 'month' || forceWindow) && monthStartIso && !ghlOppInMonth_(o, monthStartIso)) return;
+        if ((cfg.window === 'month' || forceWindow) && monthStartIso && !ghlOppInMonth_(o, monthStartIso, toIso)) return;
         const uid = o.assignedTo || o.assigned_to || '';
         let agentName = agentByGhlId_(uid);
         if (!agentName && users[uid]) {
@@ -1610,6 +1617,7 @@ function fetchMomentumApi_(fromIso, toIso, data, summary, forceWindow) {
           }
         }
         if (!agentName || !data[agentName]) {
+          delete validColumns[col]; // unknown ownership makes this column incomplete
           unattributed++;
           if (uid) unknownIds[uid] = (unknownIds[uid] || 0) + 1;
           return;
@@ -1650,11 +1658,22 @@ function fetchMomentumApi_(fromIso, toIso, data, summary, forceWindow) {
       });
     });
 
+    // Publish only complete, resolved columns. Unknown is not zero.
+    Object.keys(data).forEach(function (name) {
+      if (!data[name].cols) data[name].cols = {};
+      Object.keys(validColumns).forEach(function (col) {
+        data[name].cols[col] = col === 'Lead/Ins Quotes' ? '0/0' : '0';
+      });
+    });
+    Object.keys(map).forEach(function (col) {
+      if (!validColumns[col]) summary.problems.push('Momentum: ' + col + ' incomplete; existing cells preserved (may be stale).');
+    });
     // ---- write into the doc data ----
     let filled = 0;
     Object.keys(counts).forEach(function (agentName) {
       if (!data[agentName]) return;
       Object.keys(counts[agentName]).forEach(function (col) {
+        if (!validColumns[col]) return;
         const v = counts[agentName][col];
         if (col === 'Lead/Ins Quotes') {
           data[agentName].cols[col] = v.quotes > 0 ? (v.leads + '/' + v.quotes) : String(v.leads);
@@ -1734,7 +1753,7 @@ function fetchMomentumApi_(fromIso, toIso, data, summary, forceWindow) {
           const wonBy = {};
           let wonMtd = 0;
           wOpps.forEach(function (o) {
-            if (monthStartIso && !ghlOppInMonth_(o, monthStartIso)) return;
+            if (monthStartIso && !ghlOppInMonth_(o, monthStartIso, toIso)) return;
             wonMtd++;
             const nm = agentByGhlId_(o.assignedTo) || users[o.assignedTo] || '(unassigned)';
             wonBy[nm] = (wonBy[nm] || 0) + 1;
@@ -1888,13 +1907,10 @@ function ghlCountCarrierQuotes_(o, carriers) {
  */
 function ghlQuoteDocumentsForOpportunity_(o, carriers, m, locationId, contactCache, quoteDocIndex) {
   const opportunityFiles = ghlQuoteFileKeys_(o);
-  if (opportunityFiles.count > 0) {
-    return { documents: opportunityFiles.count, carrierQuotes: 0, contactRead: false };
-  }
 
   let contact = null;
   let contactRead = false;
-  const contactId = o && (o.contactId || o.contact_id || o.contactID);
+  const contactId = o && (o.contactId || o.contact_id || o.contactID || (o.contact && o.contact.id));
   if (contactId && m && m.API_TOKEN) {
     const cacheHasId = Object.prototype.hasOwnProperty.call(contactCache || {}, contactId);
     if (cacheHasId) {
@@ -1907,15 +1923,23 @@ function ghlQuoteDocumentsForOpportunity_(o, carriers, m, locationId, contactCac
         if (resp.getResponseCode() === 200) {
           const body = JSON.parse(resp.getContentText());
           contact = body.contact || body;
+        } else {
+          throw new Error('contact detail HTTP ' + resp.getResponseCode());
         }
-      } catch (e) { /* carrier fallback below; contact lookup is best effort */ }
+      } catch (e) { throw new Error('Momentum quote lookup failed: ' + e + '; CRM cells preserved.'); }
       if (contactCache) contactCache[contactId] = contact;
     }
   }
 
   const contactFiles = ghlQuoteFileKeys_(contact);
-  if (contactFiles.count > 0) {
-    return { documents: contactFiles.count, carrierQuotes: 0, contactRead: contactRead };
+  const uniqueFiles = {};
+  opportunityFiles.keys.concat(contactFiles.keys).forEach(function (key) { uniqueFiles[key] = true; });
+  const fileCount = Object.keys(uniqueFiles).length;
+  if (fileCount > 0) {
+    return { documents: fileCount, carrierQuotes: 0, contactRead: contactRead };
+  }
+  if (quoteDocIndex && quoteDocIndex.failed) {
+    throw new Error('Momentum quote Documents source unavailable; CRM cells preserved. Check the Documents API error above.');
   }
 
   // Documents uploaded/sent from the CRM's Documents tab are not exposed by
@@ -1936,7 +1960,7 @@ function ghlQuoteDocumentsForOpportunity_(o, carriers, m, locationId, contactCac
   };
   return {
     documents: 0,
-    carrierQuotes: ghlCountCarrierQuotes_(fallbackObject, carriers),
+    carrierQuotes: m && m.LEGACY_CARRIER_QUOTES ? ghlCountCarrierQuotes_(fallbackObject, carriers) : 0,
     contactRead: contactRead
   };
 }
@@ -1962,7 +1986,7 @@ function ghlQuoteFileKeys_(obj) {
       // A URL stored directly in a file-upload custom field. Do not count
       // ordinary text such as a carrier name as a document.
       if (!/^https?:\/\//i.test(s) && !/\.(pdf|docx?|xlsx?|csv|jpe?g|png|gif|zip|txt)(?:[?#]|$)/i.test(s)) return;
-      const key = 'url:' + s;
+      const key = 'url:' + s.split(/[?#]/)[0];
       keys[key] = true;
       return;
     }
@@ -1984,7 +2008,7 @@ function ghlQuoteFileKeys_(obj) {
     // File uploads from GHL have a stable URL. For integrations that omit
     // the URL, retain a useful de-duplication key from name + size + hint.
     const key = url
-      ? 'url:' + String(url)
+      ? 'url:' + String(url).split(/[?#]/)[0]
       : 'file:' + String(name || 'unknown') + '|' + String(size || '') + '|' + String(hint || '');
     keys[key] = true;
   };
@@ -2070,17 +2094,20 @@ function ghlGetQuoteDocumentIndex_(m, locationId, summary) {
         locationId: locationId, limit: 100, skip: page * 100
       });
     } catch (e) {
+      index.failed = true;
       if (summary) summary.problems.push('Momentum quote Documents API failed: ' + String(e));
       break;
     }
     if (resp.getResponseCode() !== 200) {
+      index.failed = true;
       if (summary) summary.problems.push('Momentum quote Documents API failed — HTTP ' +
         resp.getResponseCode() + ' — ' + ghlErrText_(resp));
       break;
     }
     let body;
-    try { body = JSON.parse(resp.getContentText()); } catch (eJ) { break; }
-    const docs = body.documents || [];
+    try { body = JSON.parse(resp.getContentText()); } catch (eJ) { index.failed = true; break; }
+    if (!Array.isArray(body.documents)) { index.failed = true; break; }
+    const docs = body.documents;
     docs.forEach(function (doc) {
       if (!doc || doc.deleted === true) return;
       const docText = [doc.name, doc.title, doc.subject, doc.type, doc.templateName]
@@ -2122,6 +2149,7 @@ function ghlGetQuoteDocumentIndex_(m, locationId, summary) {
       });
     });
     if (docs.length < 100 || (body.total !== undefined && page * 100 + docs.length >= Number(body.total))) break;
+    if (page === 19) index.failed = true;
     Utilities.sleep(200);
   }
   if (summary && index.total) {
@@ -2166,18 +2194,16 @@ function ghlCountLinkedQuoteDocuments_(o, contact, index) {
 
 // Was this opportunity won/changed in the current month? (uses the first
 // date field the CRM provides: won -> stage-change -> updated -> created)
-function ghlOppInMonth_(o, monthStartIso) {
+function ghlOppInMonth_(o, monthStartIso, toIso) {
   const fields = ['wonAt', 'won_at', 'lastStatusChangeAt', 'last_status_change_at',
-                  'lastStageChangeAt', 'last_stage_change_at',
-                  'updatedAt', 'updated_at', 'createdAt', 'created_at'];
+    'lastStageChangeAt', 'last_stage_change_at', 'updatedAt', 'updated_at', 'createdAt', 'created_at'];
   for (let i = 0; i < fields.length; i++) {
     const v = o[fields[i]];
     if (v === undefined || v === null || v === '') continue;
-    if (typeof v === 'string') return v >= monthStartIso;
-    if (typeof v === 'number') {
-      const ms = v > 2000000000 ? v : v * 1000;
-      return ms >= new Date(monthStartIso).getTime();
-    }
+    const n = /^\d+$/.test(String(v)) ? Number(v) : null;
+    const ms = n !== null ? (n > 2000000000 ? n : n * 1000) : new Date(v).getTime();
+    if (isNaN(ms)) continue;
+    return ms >= new Date(monthStartIso).getTime() && (!toIso || ms <= new Date(toIso).getTime());
   }
   return false;
 }
@@ -2415,6 +2441,23 @@ function fillTable_(doc, data, now, summary) {
       }
     }
 
+    // Reconcile point totals against the displayed agent rows, not one agent's target.
+    let earnedTotal = 0, possibleTotal = 0, pointsSeen = false;
+    for (let rr = 1; rr < table.getNumRows(); rr++) {
+      const label = normalizeName_(table.getCell(rr, col.agent === undefined ? 0 : col.agent).getText());
+      if (!label || label.indexOf('total') === 0) continue;
+      if (col.pointsEarned !== undefined && col.pointsPossible !== undefined) {
+        const e = parseNumber_(table.getCell(rr, col.pointsEarned).getText());
+        const p = parseNumber_(table.getCell(rr, col.pointsPossible).getText());
+        if (e !== null && p !== null) { earnedTotal += e; possibleTotal += p; pointsSeen = true; }
+      }
+    }
+    if (pointsSeen) {
+      setCell_(table, r, col.pointsEarned, trimNumber_(earnedTotal));
+      setCell_(table, r, col.pointsPossible, trimNumber_(possibleTotal));
+      setCell_(table, r, col.pct, possibleTotal > 0 ? (100 * earnedTotal / possibleTotal).toFixed(2) + '%' : '0%');
+    }
+
     // --- every other column is totaled from the CELLS themselves ----------
     // (exactly what the doc shows: plain numbers, comma numbers like
     // "21,897", "leads/quotes" cells; "Pending" is skipped)
@@ -2442,6 +2485,7 @@ function fillTable_(doc, data, now, summary) {
           return;
         }
         const n = Number(txt.replace(/[$,\s]/g, ''));
+        if (sc[1] === 'lq' && !isNaN(n)) { lqTotal.leads += n; lqTotal.seen = true; }
         if (!isNaN(n)) cellTotals[sc[0]] = (cellTotals[sc[0]] || 0) + n;
       });
     }
