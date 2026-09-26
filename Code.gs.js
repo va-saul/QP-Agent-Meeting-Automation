@@ -1,3 +1,4 @@
+// v2.15 — Leads & Quotes accuracy: team list, quote-Documents API, deep pagination.
 /*******************************************************************************
  * QP TRUCKING SOLUTIONS — AGENT TRAINING MEETING AUTOMATION — ALL-IN-ONE CODE
  * Paste this ENTIRE file into the Apps Script editor as "Code.gs".
@@ -18,6 +19,33 @@
  *        - Term Sheets / Quotes / Policies / Premium         -> Momentum CRM
  *        - % Achieved                                        -> calculated
  *   5. Emails a summary of what was filled and what needs a manual check.
+ *
+ * v2.15: LEADS & QUOTES ACCURACY — the three CRM API breaks that froze the
+ *   Lead/Ins Quotes (and Policies / Premium) columns are fixed:
+ *   - GET /users/ REJECTS "limit" (HTTP 422 "property limit should not
+ *     exist"), so the team list came back empty and deal owners could not be
+ *     attributed. The team is now read WITHOUT limit (self-verifying "page"
+ *     pagination), with GET /users/search (v3 — where skip/limit are legal)
+ *     as the fallback, plus per-owner-id resolution (a 404 proves the user
+ *     no longer exists, so the deal can be skipped instead of freezing).
+ *   - GET /proposals/document REJECTS limit=100 (HTTP 422 "limit must not be
+ *     greater than 21"), which killed the whole quote-Documents source. It
+ *     now pages 20 records at a time (documented params: limit/skip/total).
+ *   - The opportunities search stopped at 10 pages (1000 records), so the
+ *     1000+ record "Insurance Quote Needed" pipeline was discarded and its
+ *     columns kept stale cells. Fetches now use the documented server-side
+ *     filters pipelineStageId + status (whole-pipeline fetch only as a
+ *     fallback), de-duplicate pages by opportunity id, follow meta.total,
+ *     and page until the stage is fully read.
+ *   Attribution is now precise instead of all-or-nothing: deals owned by
+ *   KNOWN non-agents (admins, ex-staff, unassigned) are skipped and listed
+ *   in the morning email; only an owner that cannot be read at all still
+ *   preserves the previous cells. A failed quote lookup no longer aborts
+ *   the run — failures are counted and reported (may undercount, visible).
+ *   Double-Incentive states now read the deal's contact record (the search
+ *   response never embedded it — states were always unreadable before).
+ *   One run = one shared cache (pipelines, team, quote documents, contact
+ *   records), so the bonus pass never re-pays the main pass' API calls.
  *
  * v2.13.0: BONUS CONTEST (doc page 2) goes live. Settings (Dashboard ->
  *   Bonus contest) holds the window dates + an editable program list; every
@@ -320,7 +348,12 @@ const DEFAULT_CONFIG = {
       'Policies Bound':  { pipeline: 'Insurance Quote Needed', stage: 'Closed sale', status: 'won', window: 'month' },
       'Premium Written': { pipeline: 'Insurance Quote Needed', stage: 'Closed sale', status: 'won', window: 'month' }
     },
+    LEGACY_CARRIER_QUOTES: false, // opt in only if carrier mentions are your agreed quote metric
     QUOTE_CARRIERS: ['Progressive', 'Geico', 'Canal', 'Cover Badger', 'Cover Whale', 'Dynamic'],
+    // v2.15 tuning (defaults are safe; no Dashboard field needed):
+    MAX_QUOTE_CONTACT_LOOKUPS: 300,  // per run: contact records checked for quote files
+    DOC_INDEX_MAX_PAGES: 100,        // quote-Documents index pages (20 documents each)
+    STAGE_FETCH_MAX_PAGES: 50,       // opportunities pages per pipeline/stage (100 each)
     STAGE_TO_COLUMN: {},            // legacy, unused
     SHEET: {
       SPREADSHEET_ID: '',
@@ -1498,6 +1531,135 @@ function fetchMomentumSheet_(data, summary) {
   safely skips and reports — never writes guessed numbers.
 ------------------------------------------------------------------------------*/
 
+/* One Apps Script execution = one cache. The meeting run AND the page-2 bonus
+   pass call the same collectors; this cache (30-minute freshness) makes the
+   second pass free: pipelines, team list, quote-Documents index and contact
+   records are fetched once per run, not once per pass. */
+var GHL_RUN_CACHE = null;
+
+function ghlRunCache_() {
+  const now = Date.now();
+  if (!GHL_RUN_CACHE || !GHL_RUN_CACHE.ts ||
+      (now - GHL_RUN_CACHE.ts) > 30 * 60 * 1000) {
+    GHL_RUN_CACHE = {
+      ts: now, locationId: undefined, pipelines: {}, users: {},
+      docIndex: {}, contacts: {}
+    };
+  }
+  return GHL_RUN_CACHE;
+}
+
+// Pipelines (+ their stages) for one location — cached for the whole run.
+function ghlGetPipelines_(m, locationId) {
+  const cache = ghlRunCache_();
+  if (cache.pipelines[locationId]) return cache.pipelines[locationId];
+  const pResp = ghlGet_(m, '/opportunities/pipelines', 'v3', { locationId: locationId });
+  if (pResp.getResponseCode() !== 200) {
+    throw 'pipelines HTTP ' + pResp.getResponseCode() + ' — ' + ghlErrText_(pResp);
+  }
+  const pipelines = JSON.parse(pResp.getContentText()).pipelines || [];
+  cache.pipelines[locationId] = pipelines;
+  return pipelines;
+}
+
+/* Fetches EVERY opportunity of one pipeline — optionally one stage and one
+   status — with real pagination. Added in v2.15 after "pagination limit
+   reached" froze the Insurance Quote Needed columns:
+     - server-side filters first (pipelineStageId + status are documented v3
+       params), so a 1000+ record pipeline is no longer downloaded whole;
+     - if the stage filter is rejected (HTTP error) or ignored (records from
+       other stages come back), it retries the whole pipeline and the caller
+       keeps filtering client-side — the v2.14 behaviour, never worse;
+     - pages are de-duplicated by opportunity id, so a broken "page" param
+       (the same page forever) can no longer masquerade as ten full pages;
+     - meta.total, when the API sends it, is followed exactly.
+   Returns { opps, complete, note } — note is set when something was off. */
+function ghlFetchOpportunitiesAll_(m, locationId, pipeline, opts) {
+  opts = opts || {};
+  const limit = 100;
+  const maxPages = Number(opts.maxPages || 50);
+  const stageId = String(opts.stageId || '');
+  const status = String(opts.status || '');
+  let useStage = !!stageId;
+  let lastNote = '';
+  let lastNotice = '';
+  for (let round = 0; round < 2; round++) {
+    const byId = {};
+    const opps = [];
+    let total = null;
+    let complete = false;
+    let errCode = 0;
+    let errText = '';
+    let filterIgnored = false;
+    for (let page = 1; page <= maxPages; page++) {
+      const params = { locationId: locationId, pipelineId: pipeline.id,
+                       limit: limit, page: page };
+      if (useStage) params.pipelineStageId = stageId;
+      params.status = status || 'all';     // explicit, like the old fetch
+      let resp;
+      try {
+        resp = ghlGet_(m, '/opportunities/search', 'v3', params);
+      } catch (e) {
+        return { opps: [], complete: false, note: 'request error — ' + e };
+      }
+      if (resp.getResponseCode() !== 200) {
+        errCode = resp.getResponseCode();
+        errText = ghlErrText_(resp);
+        break;
+      }
+      let body;
+      try { body = JSON.parse(resp.getContentText()); } catch (eJ) { errText = 'invalid JSON response'; break; }
+      const list = body.opportunities;
+      if (!Array.isArray(list)) { errText = 'no opportunities array in response'; break; }
+      let fresh = 0;
+      list.forEach(function (o) {
+        const id = String(o.id || o._id || '');
+        if (id && !byId[id]) { byId[id] = true; opps.push(o); fresh++; }
+      });
+      if (body.meta && Number(body.meta.total) > 0) total = Number(body.meta.total);
+      // Was the stage filter honored? Records from other stages mean "no".
+      if (useStage && list.length) {
+        const wrongStage = list.some(function (o) {
+          const sid = String(o.pipelineStageId || o.pipeline_stage_id || '');
+          return sid && sid !== stageId;
+        });
+        if (wrongStage) { filterIgnored = true; break; }
+      }
+      if (list.length < limit) { complete = true; break; }
+      if (fresh === 0) {
+        // The page param is stuck (same records again) — everything we can
+        // read has been read. Complete only when the total confirms it.
+        complete = (total === null || opps.length >= total);
+        if (!complete) lastNote = 'pagination stopped returning new records after ' + opps.length + ' of ' + total;
+        break;
+      }
+      if (total !== null && opps.length >= total) { complete = true; break; }
+      Utilities.sleep(400);
+    }
+    if (filterIgnored && useStage) {
+      lastNotice = 'stage filter ignored by the API — fetched the whole pipeline instead';
+      useStage = false;
+      continue;                        // retry pipeline-wide, filter client-side
+    }
+    if (errCode && useStage) {
+      lastNotice = 'stage filter rejected (HTTP ' + errCode + ') — fetching the whole pipeline instead';
+      useStage = false;
+      continue;                        // maybe the param, not the request, is bad
+    }
+    if (errCode) {
+      return { opps: opps, complete: false,
+               note: 'opportunities HTTP ' + errCode + ' — ' + errText };
+    }
+    if (!complete && !lastNote) {
+      lastNote = 'pagination limit reached at ' + maxPages + ' page(s) / ' + opps.length + ' record(s)' +
+        (total !== null ? ' of ' + total : '');
+    }
+    return { opps: opps, complete: complete,
+             note: complete ? '' : lastNote, notice: lastNotice };
+  }
+  return { opps: [], complete: false, note: 'unreachable' };
+}
+
 function fetchMomentumApi_(fromIso, toIso, data, summary, forceWindow) {
   const CONFIG = getCfg_();
   const m = CONFIG.MOMENTUM;
@@ -1517,16 +1679,18 @@ function fetchMomentumApi_(fromIso, toIso, data, summary, forceWindow) {
     }
 
     // ---- pipelines + stages (names -> ids, forgiving matching) ----
-    const pResp = ghlGet_(m, '/opportunities/pipelines', 'v3', { locationId: locationId });
-    if (pResp.getResponseCode() !== 200) {
-      throw 'pipelines HTTP ' + pResp.getResponseCode() + ' — ' + ghlErrText_(pResp);
-    }
-    const pipelines = JSON.parse(pResp.getContentText()).pipelines || [];
+    const pipelines = ghlGetPipelines_(m, locationId);
     const pipeByKey = {};
     pipelines.forEach(function (p) { pipeByKey[ghlNorm_(p.name)] = p; });
 
-    // ---- fetch all opportunities for the pipelines we need ----
-    const oppsByPipeline = {};
+    // ---- fetch opportunities for every pipeline/stage/status combo we need.
+    //      v2.15: the search is filtered SERVER-SIDE by stage (+status) — the
+    //      documented v3 params — so a 1000+ record pipeline is no longer
+    //      downloaded whole, and pagination runs until the stage is complete.
+    //      If the server-side filter is rejected or ignored, the whole
+    //      pipeline is fetched and the stage filter stays client-side.
+    const oppsByPipeline = {};   // pipeline name -> { pipeline, stages, opps }
+    const oppsByKey = {};        // "pipeline|stage|status" -> { opps, complete }
     const neededPipes = {};
     Object.keys(map).forEach(function (col) {
       if (map[col] && map[col].pipeline) neededPipes[map[col].pipeline] = true;
@@ -1540,24 +1704,41 @@ function fetchMomentumApi_(fromIso, toIso, data, summary, forceWindow) {
       }
       const stageIds = {};
       (p.stages || []).forEach(function (s) { stageIds[ghlNorm_(s.name)] = s.id; });
-      const opps = [];
-      for (let page = 1; page <= 10; page++) {
-        const oResp = ghlGet_(m, '/opportunities/search', 'v3',
-          { locationId: locationId, pipelineId: p.id, status: 'all', limit: 100, page: page });
-        if (oResp.getResponseCode() !== 200) {
-          summary.problems.push('Momentum: opportunities for pipeline "' + p.name + '" failed — HTTP ' +
-            oResp.getResponseCode() + ' — ' + ghlErrText_(oResp));
-          break;
+
+      // which stage/status combos does the mapping need from this pipeline?
+      const combos = {};
+      Object.keys(map).forEach(function (col) {
+        const cfg = map[col] || {};
+        if (ghlNorm_(cfg.pipeline || '') !== ghlNorm_(pn)) return;
+        const stageKey = ghlNorm_(cfg.stage || '');
+        const statusKey = String(cfg.status || '').toLowerCase();
+        if (!combos[stageKey + '/' + statusKey]) {
+          combos[stageKey + '/' + statusKey] = { stage: cfg.stage || '', status: statusKey };
         }
-        const list = JSON.parse(oResp.getContentText()).opportunities || [];
-        opps.push.apply(opps, list);
-        if (list.length < 100) break;
-        Utilities.sleep(400);
-      }
-      oppsByPipeline[pn] = { pipeline: p, stages: stageIds, opps: opps };
+      });
+
+      const unionById = {};
+      const union = [];
+      Object.keys(combos).forEach(function (ck) {
+        const cb = combos[ck];
+        const stageId = cb.stage ? (stageIds[ghlNorm_(cb.stage)] || '') : '';
+        const res = ghlFetchOpportunitiesAll_(m, locationId, p,
+          { stageId: stageId, status: cb.status, maxPages: m.STAGE_FETCH_MAX_PAGES });
+        const comboLabel = ' (' + p.name + (cb.stage ? ' / ' + cb.stage : '') +
+          (cb.status ? ' / ' + cb.status : '') + ').';
+        if (res.notice) summary.lines.push('Momentum: ' + res.notice + comboLabel);
+        if (res.note) summary.problems.push('Momentum: ' + res.note + comboLabel);
+        oppsByKey[ghlNorm_(pn) + '|' + ghlNorm_(cb.stage) + '|' + cb.status] =
+          { opps: res.opps, complete: res.complete };
+        res.opps.forEach(function (o) {
+          const id = String(o.id || o._id || '');
+          if (id && !unionById[id]) { unionById[id] = true; union.push(o); }
+        });
+      });
+      oppsByPipeline[pn] = { pipeline: p, stages: stageIds, opps: union };
     });
 
-    // ---- users: assignedTo id -> name (list w/ retry, then per-user) ----
+    // ---- users: assignedTo id -> name (list sources, then per-owner) ----
     const seenIds = {};
     Object.keys(oppsByPipeline).forEach(function (pn) {
       (oppsByPipeline[pn].opps || []).forEach(function (o) {
@@ -1570,6 +1751,8 @@ function fetchMomentumApi_(fromIso, toIso, data, summary, forceWindow) {
     if (usersRes.err) {
       summary.problems.push('Momentum: could not read the team list from the CRM (' +
         usersRes.err.substring(0, 120) + '). Attribution may be incomplete — check the skipped-owner list.');
+    } else if (usersRes.how) {
+      summary.lines.push('Momentum: team list read via ' + usersRes.how + '.');
     }
 
     // Documents & Contracts are stored at the location level rather than
@@ -1583,9 +1766,14 @@ function fetchMomentumApi_(fromIso, toIso, data, summary, forceWindow) {
     // ---- apply the mapping ----
     const monthStartIso = fromIso || null;
     const counts = {};
-    let unattributed = 0, anyQuoteInfo = false, noQuoteSkipped = 0;
+    const validColumns = {};
+    let unattributed = 0, anyQuoteInfo = false, noQuoteSkipped = 0, quoteLookupErrors = 0;
     let quoteDocumentLeads = 0, quoteDocumentCount = 0, contactDocumentsRead = 0;
-    const contactCache = {};
+    let skippedUnassigned = 0;
+    const skippedNonAgent = {};
+    // Shared contact cache (run-level): the bonus pass reuses every contact
+    // record the main pass already read, and the lookup budget is per run.
+    const contactCache = ghlRunCache_().contacts;
     const unknownIds = {};
     Object.keys(map).forEach(function (col) {
       const cfg = map[col];
@@ -1598,10 +1786,16 @@ function fetchMomentumApi_(fromIso, toIso, data, summary, forceWindow) {
           '". Stages there: ' + (entry.pipeline.stages || []).map(function (s) { return s.name; }).join(', '));
         return;
       }
-      entry.opps.forEach(function (o) {
+      // v2.15: each column reads its own pipeline/stage/status fetch result.
+      const combo = oppsByKey[ghlNorm_(cfg.pipeline) + '|' + ghlNorm_(cfg.stage || '') + '|' +
+        String(cfg.status || '').toLowerCase()];
+      if (!combo) return;
+      if (!combo.complete) return;   // reported below, once, per column
+      validColumns[col] = true;
+      combo.opps.forEach(function (o) {
         if (stageId && (o.pipelineStageId || o.pipeline_stage_id) !== stageId) return;
         if (cfg.status && String(o.status || '').toLowerCase() !== String(cfg.status).toLowerCase()) return;
-        if ((cfg.window === 'month' || forceWindow) && monthStartIso && !ghlOppInMonth_(o, monthStartIso)) return;
+        if ((cfg.window === 'month' || forceWindow) && monthStartIso && !ghlOppInMonth_(o, monthStartIso, toIso)) return;
         const uid = o.assignedTo || o.assigned_to || '';
         let agentName = agentByGhlId_(uid);
         if (!agentName && users[uid]) {
@@ -1610,6 +1804,20 @@ function fetchMomentumApi_(fromIso, toIso, data, summary, forceWindow) {
           }
         }
         if (!agentName || !data[agentName]) {
+          // v2.15 attribution is precise instead of all-or-nothing:
+          //   - no owner set            -> skip the deal (it is nobody's number)
+          //   - owner is a KNOWN user who is not a doc agent (admin, ex-staff)
+          //     or a configured agent outside this doc -> skip the deal and
+          //     list it in the email
+          //   - owner could not be read from the CRM at all -> ONLY this
+          //     preserves the cells (attribution really is incomplete).
+          if (!uid) { skippedUnassigned++; return; }
+          if (users[uid] || usersRes.knownMissing[uid] || agentName) {
+            const label = users[uid] || agentName || '(deleted user ' + uid + ')';
+            skippedNonAgent[label] = (skippedNonAgent[label] || 0) + 1;
+            return;
+          }
+          delete validColumns[col]; // unknown ownership makes this column incomplete
           unattributed++;
           if (uid) unknownIds[uid] = (unknownIds[uid] || 0) + 1;
           return;
@@ -1623,11 +1831,19 @@ function fetchMomentumApi_(fromIso, toIso, data, summary, forceWindow) {
           // to that lead, not one carrier name in the opportunity text. The
           // documents can be stored in a multi-file custom field on either
           // the opportunity or its contact. Read the opportunity first, then
-          // the contact when the search response did not include files. Keep
-          // the carrier-name check as a backwards-compatible fallback for
-          // older records that predate file attachments.
-          let quoteResult = ghlQuoteDocumentsForOpportunity_(
-            o, m.QUOTE_CARRIERS, m, locationId, contactCache, quoteDocIndex);
+          // the linked Documents & Contracts index, then the contact when
+          // neither had files. Keep the carrier-name check as a backwards-
+          // compatible fallback for older records without attachments.
+          // v2.15: a failed lookup counts as "no quote found" and is
+          // reported — it no longer aborts the whole column.
+          let quoteResult = null;
+          try {
+            quoteResult = ghlQuoteDocumentsForOpportunity_(
+              o, m.QUOTE_CARRIERS, m, locationId, contactCache, quoteDocIndex);
+          } catch (eQ) {
+            quoteLookupErrors++;
+            quoteResult = { documents: 0, carrierQuotes: 0, contactRead: false };
+          }
           if (quoteResult.contactRead) contactDocumentsRead++;
           const q = quoteResult.documents || quoteResult.carrierQuotes || 0;
           if (quoteResult.documents > 0) {
@@ -1650,11 +1866,22 @@ function fetchMomentumApi_(fromIso, toIso, data, summary, forceWindow) {
       });
     });
 
+    // Publish only complete, resolved columns. Unknown is not zero.
+    Object.keys(data).forEach(function (name) {
+      if (!data[name].cols) data[name].cols = {};
+      Object.keys(validColumns).forEach(function (col) {
+        data[name].cols[col] = col === 'Lead/Ins Quotes' ? '0/0' : '0';
+      });
+    });
+    Object.keys(map).forEach(function (col) {
+      if (!validColumns[col]) summary.problems.push('Momentum: ' + col + ' incomplete; existing cells preserved (may be stale).');
+    });
     // ---- write into the doc data ----
     let filled = 0;
     Object.keys(counts).forEach(function (agentName) {
       if (!data[agentName]) return;
       Object.keys(counts[agentName]).forEach(function (col) {
+        if (!validColumns[col]) return;
         const v = counts[agentName][col];
         if (col === 'Lead/Ins Quotes') {
           data[agentName].cols[col] = v.quotes > 0 ? (v.leads + '/' + v.quotes) : String(v.leads);
@@ -1704,6 +1931,26 @@ function fetchMomentumApi_(fromIso, toIso, data, summary, forceWindow) {
         quoteDocumentCount + ' attached quote document(s)' +
         (contactDocumentsRead ? ' (' + contactDocumentsRead + ' contact record(s) checked).' : '.'));
     }
+    // v2.15: transparent attribution — what was excluded and why.
+    const skippedNon = Object.keys(skippedNonAgent).map(function (k) {
+      return k + ' ' + skippedNonAgent[k];
+    });
+    if (skippedUnassigned || skippedNon.length) {
+      summary.lines.push('Momentum attribution: ' +
+        (skippedNon.length ? skippedNon.join(', ') + '; ' : '') +
+        skippedUnassigned + ' unassigned deal(s) excluded (owners are not doc agents).');
+    }
+    const qStats = contactCache.__stats || { fails: 0, skips: 0, max: 0 };
+    if (qStats.fails || quoteLookupErrors) {
+      summary.problems.push('Momentum: ' + qStats.fails + ' contact lookup(s) failed' +
+        (quoteLookupErrors ? ' and ' + quoteLookupErrors + ' quote lookup error(s)' : '') +
+        ' — Lead/Ins Quotes may undercount; re-running in a few minutes usually fixes it.');
+    }
+    if (qStats.skips) {
+      summary.problems.push('Momentum: contact-file check skipped for ' + qStats.skips +
+        ' lead(s) — lookup budget of ' + qStats.max +
+        ' reached — Lead/Ins Quotes may undercount.');
+    }
     if (unattributed) {
       const idList = Object.keys(unknownIds).map(function (id) {
         return id + ' (' + unknownIds[id] + ' deal' + (unknownIds[id] > 1 ? 's' : '') +
@@ -1727,14 +1974,13 @@ function fetchMomentumApi_(fromIso, toIso, data, summary, forceWindow) {
     try {
       const fp = pipeByKey[ghlNorm_('Factoring Prospect')];
       if (fp) {
-        const wResp = ghlGet_(m, '/opportunities/search', 'v3',
-          { locationId: locationId, pipelineId: fp.id, status: 'won', limit: 100, page: 1 });
-        if (wResp.getResponseCode() === 200) {
-          const wOpps = JSON.parse(wResp.getContentText()).opportunities || [];
+        const won = ghlFetchOpportunitiesAll_(m, locationId, fp, { status: 'won', maxPages: 10 });
+        if (won.complete) {
+          const wOpps = won.opps;
           const wonBy = {};
           let wonMtd = 0;
           wOpps.forEach(function (o) {
-            if (monthStartIso && !ghlOppInMonth_(o, monthStartIso)) return;
+            if (monthStartIso && !ghlOppInMonth_(o, monthStartIso, toIso)) return;
             wonMtd++;
             const nm = agentByGhlId_(o.assignedTo) || users[o.assignedTo] || '(unassigned)';
             wonBy[nm] = (wonBy[nm] || 0) + 1;
@@ -1774,39 +2020,116 @@ function ghlErrText_(resp) {
   return String(resp.getContentText()).substring(0, 200);
 }
 
-// Team users: id -> name. Tries the user list twice; if unavailable, falls
-// back to fetching each user by id. Returns {users, err}.
+/* Team users: id -> name. v2.15 fix: GET /users/ REJECTS a "limit" query
+   param (HTTP 422 "property limit should not exist") — the old call sent
+   limit=100, the whole team list failed, and deal owners could not be
+   attributed. The team is now read without it:
+     1. GET /users/?locationId=... — deprecated endpoint, no limit; "page"
+        is used self-verifyingly (stop when a page adds no new users).
+     2. GET /users/search (Version v3) — the CURRENT endpoint, where
+        skip/limit are legal params; paged by skip until count is reached.
+     3. Any owner id that is still unknown is resolved one by one with
+        GET /users/{id} — a 404 proves the user no longer exists, so deals
+        they own can be skipped instead of freezing the column.
+   Result is cached for the whole run (the bonus pass reuses it) and
+   returned as { users, knownMissing, unresolved, err, how }. */
 function ghlGetUsers_(m, ids, locationId) {
-  const users = {};
-  let listErr = '';
-  const userParams = { limit: 100 };
-  if (locationId) userParams.locationId = locationId;   // the endpoint requires it
-  for (let attempt = 1; attempt <= 2; attempt++) {
-    try {
-      const uResp = ghlGet_(m, '/users/', '2021-07-28', userParams);
-      if (uResp.getResponseCode() === 200) {
-        (JSON.parse(uResp.getContentText()).users || []).forEach(function (u) {
-          users[u.id] = u.name || u.email || u.id;
-        });
-        return { users: users, err: '' };
-      }
-      listErr = 'HTTP ' + uResp.getResponseCode() + ' — ' + ghlErrText_(uResp);
-    } catch (e) { listErr = String(e); }
-    if (attempt === 1) Utilities.sleep(1500);
+  const cache = ghlRunCache_();
+  const key = String(locationId || 'none');
+  if (!cache.users[key]) {
+    cache.users[key] = { users: {}, knownMissing: {}, unresolved: {}, attempted: {},
+                         err: '', how: '' };
   }
+  const entry = cache.users[key];
+
+  // ---- list sources: tried once per run ------------------------------------
+  if (!entry.listTried) {
+    entry.listTried = true;
+    let listErr = '';
+
+    // source 1: deprecated GET /users/ — NO limit param (it 422s)
+    try {
+      let page = 1;
+      while (page <= 30) {
+        const params = locationId ? { locationId: locationId } : {};
+        if (page > 1) params.page = page;
+        const uResp = ghlGet_(m, '/users/', '2021-07-28', params);
+        if (uResp.getResponseCode() !== 200) {
+          listErr = 'HTTP ' + uResp.getResponseCode() + ' — ' + ghlErrText_(uResp);
+          break;
+        }
+        const list = JSON.parse(uResp.getContentText()).users || [];
+        let fresh = 0;
+        list.forEach(function (u) {
+          if (u.id && !entry.users[u.id]) {
+            entry.users[u.id] = u.name || u.email || u.id;
+            fresh++;
+          }
+        });
+        if (!list.length || fresh === 0) break;      // end of list (or page stuck)
+        page++;
+        Utilities.sleep(300);
+      }
+      if (Object.keys(entry.users).length) {
+        entry.how = '/users/ list (' + Object.keys(entry.users).length + ' user(s))';
+        listErr = '';    // page 2+ may reject the page param — the team itself was read
+      }
+    } catch (e) { listErr = String(e); }
+
+    // source 2: current GET /users/search (v3 — skip/limit are legal there)
+    if (!Object.keys(entry.users).length) {
+      try {
+        let skip = 0;
+        while (skip < 2000) {
+          const sParams = { limit: 100, skip: skip };
+          if (locationId) sParams.locationId = locationId;
+          const sResp = ghlGet_(m, '/users/search', 'v3', sParams);
+          if (sResp.getResponseCode() !== 200) {
+            if (!listErr) listErr = 'users/search HTTP ' + sResp.getResponseCode() + ' — ' + ghlErrText_(sResp);
+            break;
+          }
+          const body = JSON.parse(sResp.getContentText());
+          const list = body.users || [];
+          list.forEach(function (u) {
+            if (u.id) entry.users[u.id] = u.name || u.email || u.id;
+          });
+          skip += list.length;
+          const total = Number(body.count || 0);
+          if (!list.length || (total && skip >= total)) break;
+          Utilities.sleep(300);
+        }
+        if (Object.keys(entry.users).length) {
+          entry.how = '/users/search (' + Object.keys(entry.users).length + ' user(s))';
+          listErr = '';
+        }
+      } catch (e) { if (!listErr) listErr = String(e); }
+    }
+    entry.err = listErr;
+  }
+
+  // ---- per-owner resolution: every call, for ids not known yet -------------
   (ids || []).forEach(function (id) {
-    if (!id || users[id]) return;
+    if (!id || entry.attempted[id]) return;
+    entry.attempted[id] = true;
+    if (entry.users[id] || entry.knownMissing[id]) return;
     try {
       const r = ghlGet_(m, '/users/' + id, '2021-07-28', locationId ? { locationId: locationId } : {});
-      if (r.getResponseCode() === 200) {
+      const code = r.getResponseCode();
+      if (code === 200) {
         const j = JSON.parse(r.getContentText());
         const u = j.user || j;
-        users[id] = u.name || ((u.firstName || '') + ' ' + (u.lastName || '')).trim() || u.email || id;
+        entry.users[id] = u.name || ((u.firstName || '') + ' ' + (u.lastName || '')).trim() || u.email || id;
+      } else if (code === 404) {
+        entry.knownMissing[id] = true;    // the user really does not exist
+      } else {
+        entry.unresolved[id] = true;
       }
-    } catch (e) { /* skip */ }
-    Utilities.sleep(300);
+    } catch (e) {
+      entry.unresolved[id] = true;
+    }
+    Utilities.sleep(250);
   });
-  return { users: users, err: listErr };
+  return entry;
 }
 
 // "Follow Up" == "follow-up" == "FollowUp" for pipeline/stage matching
@@ -1831,24 +2154,30 @@ function ghlFindLocationId_(obj) {
 
 // Finds the sub-account (location) id: from Settings if set, otherwise read
 // off any contact, then off any user (the token is sub-account level).
+// v2.15: cached for the whole run; the /users/ probe no longer sends "limit"
+// (that endpoint rejects it with HTTP 422).
 function ghlResolveLocationId_(m) {
   const fromSettings = sanitizeLocationId_(m.LOCATION_ID);
   if (fromSettings) return fromSettings;
+  const cache = ghlRunCache_();
+  if (cache.locationId !== undefined) return cache.locationId;
+  let found = '';
   try {
     const resp = ghlGet_(m, '/contacts/', '2021-07-28', { limit: 1 });
     if (resp.getResponseCode() === 200) {
-      const found = ghlFindLocationId_(JSON.parse(resp.getContentText()));
-      if (found) return found;
+      found = ghlFindLocationId_(JSON.parse(resp.getContentText()));
     }
   } catch (e) { /* ignore */ }
-  try {
-    const uResp = ghlGet_(m, '/users/', '2021-07-28', { limit: 10 });
-    if (uResp.getResponseCode() === 200) {
-      const found = ghlFindLocationId_(JSON.parse(uResp.getContentText()));
-      if (found) return found;
-    }
-  } catch (e) { /* ignore */ }
-  return '';
+  if (!found) {
+    try {
+      const uResp = ghlGet_(m, '/users/', '2021-07-28', {});
+      if (uResp.getResponseCode() === 200) {
+        found = ghlFindLocationId_(JSON.parse(uResp.getContentText()));
+      }
+    } catch (e) { /* ignore */ }
+  }
+  cache.locationId = found;
+  return found;
 }
 
 // Did this opportunity mention any quoted carrier (Progressive, Geico, ...)?
@@ -1880,54 +2209,81 @@ function ghlCountCarrierQuotes_(o, carriers) {
  *   { customFields: [{ field_value: [{ url, meta: { originalname, ... } }] }] }
  *   { attachments: [{ url, fileName: ... }] }
  *   contact.customFields[...]       // contact-level document field
+ *   Documents & Contracts record linked to the lead's contact/opportunity
  *
- * The opportunity search response does not always embed the contact. When it
- * does not contain a file, the caller fetches the contact by contactId. The
- * returned keys let us de-duplicate the outer file object and its nested
+ * Lookup order (v2.15 — cheapest and most reliable first):
+ *   1. files on the opportunity itself (already in the search payload)
+ *   2. the contact record — file-upload custom fields, unioned with the
+ *      opportunity's files. Fetched once per contact per RUN (shared
+ *      cache), with a per-run budget so a huge stage cannot exceed the
+ *      script's runtime. A failed fetch no longer aborts the column — it
+ *      is counted and reported (the lead may undercount, visibly).
+ *   3. quote documents linked to the lead's contact/opportunity in the
+ *      location-wide Documents & Contracts index (in memory, no API call)
+ *   4. legacy carrier-name mentions (opt-in only).
+ * The returned file keys de-duplicate the outer file object and its nested
  * meta.url (otherwise every upload would be counted twice).
  */
 function ghlQuoteDocumentsForOpportunity_(o, carriers, m, locationId, contactCache, quoteDocIndex) {
-  const opportunityFiles = ghlQuoteFileKeys_(o);
-  if (opportunityFiles.count > 0) {
-    return { documents: opportunityFiles.count, carrierQuotes: 0, contactRead: false };
+  const ctx = contactCache || {};
+  if (!ctx.__stats) {
+    const budget = Number((m && m.MAX_QUOTE_CONTACT_LOOKUPS) || 300);
+    ctx.__stats = { left: budget, max: budget, fails: 0, skips: 0 };
   }
 
+  // 1. files on the opportunity itself (free — already fetched)
+  const opportunityFiles = ghlQuoteFileKeys_(o);
+
+  // 2. the contact record (cached per run; budgeted; failures are non-fatal).
+  //    The union of opportunity + contact files is the quote count — an early
+  //    return on opportunity files alone would undercount the quotes.
   let contact = null;
   let contactRead = false;
-  const contactId = o && (o.contactId || o.contact_id || o.contactID);
+  const contactId = o && (o.contactId || o.contact_id || o.contactID || (o.contact && o.contact.id));
   if (contactId && m && m.API_TOKEN) {
-    const cacheHasId = Object.prototype.hasOwnProperty.call(contactCache || {}, contactId);
-    if (cacheHasId) {
-      contact = contactCache[contactId];
-    } else {
+    if (Object.prototype.hasOwnProperty.call(ctx, contactId)) {
+      contact = ctx[contactId];
+    } else if (ctx.__stats.left > 0) {
+      ctx.__stats.left--;
       contactRead = true;
-      contact = null;
       try {
         const resp = ghlGet_(m, '/contacts/' + encodeURIComponent(contactId), '2021-07-28', {});
         if (resp.getResponseCode() === 200) {
           const body = JSON.parse(resp.getContentText());
           contact = body.contact || body;
+        } else {
+          ctx.__stats.fails++;           // counted + reported, never thrown
         }
-      } catch (e) { /* carrier fallback below; contact lookup is best effort */ }
-      if (contactCache) contactCache[contactId] = contact;
+      } catch (e) {
+        ctx.__stats.fails++;
+      }
+      ctx[contactId] = contact;
+      Utilities.sleep(120);              // light pacing against rate limits
+    } else {
+      ctx.__stats.skips++;
     }
   }
 
   const contactFiles = ghlQuoteFileKeys_(contact);
-  if (contactFiles.count > 0) {
-    return { documents: contactFiles.count, carrierQuotes: 0, contactRead: contactRead };
+  const uniqueFiles = {};
+  opportunityFiles.keys.concat(contactFiles.keys).forEach(function (key) { uniqueFiles[key] = true; });
+  const fileCount = Object.keys(uniqueFiles).length;
+  if (fileCount > 0) {
+    return { documents: fileCount, carrierQuotes: 0, contactRead: contactRead };
   }
 
-  // Documents uploaded/sent from the CRM's Documents tab are not exposed by
-  // GET /contacts/:id in every account. The location-level Documents &
-  // Contracts index fills that gap when the document is linked to this lead.
-  const linkedDocuments = ghlCountLinkedQuoteDocuments_(o, contact, quoteDocIndex);
-  if (linkedDocuments > 0) {
-    return { documents: linkedDocuments, carrierQuotes: 0, contactRead: contactRead };
+  // 3. linked Documents & Contracts — matched on the ids/names we have. (A
+  //    failed index is simply skipped; the fetch itself already reported
+  //    the error once.)
+  if (quoteDocIndex && !quoteDocIndex.failed) {
+    const linkedDocuments = ghlCountLinkedQuoteDocuments_(o, contact, quoteDocIndex);
+    if (linkedDocuments > 0) {
+      return { documents: linkedDocuments, carrierQuotes: 0, contactRead: contactRead };
+    }
   }
 
-  // Old CRM records may only contain carrier names such as "Progressive"
-  // and have no uploaded-file metadata. Preserve their previous behavior.
+  // 4. Old CRM records may only contain carrier names such as "Progressive"
+  //    and have no uploaded-file metadata. Opt-in only.
   const fallbackObject = {
     name: o && o.name,
     customFields: (o && (o.customFields || o.custom_fields)) || [],
@@ -1936,7 +2292,7 @@ function ghlQuoteDocumentsForOpportunity_(o, carriers, m, locationId, contactCac
   };
   return {
     documents: 0,
-    carrierQuotes: ghlCountCarrierQuotes_(fallbackObject, carriers),
+    carrierQuotes: m && m.LEGACY_CARRIER_QUOTES ? ghlCountCarrierQuotes_(fallbackObject, carriers) : 0,
     contactRead: contactRead
   };
 }
@@ -1962,7 +2318,7 @@ function ghlQuoteFileKeys_(obj) {
       // A URL stored directly in a file-upload custom field. Do not count
       // ordinary text such as a carrier name as a document.
       if (!/^https?:\/\//i.test(s) && !/\.(pdf|docx?|xlsx?|csv|jpe?g|png|gif|zip|txt)(?:[?#]|$)/i.test(s)) return;
-      const key = 'url:' + s;
+      const key = 'url:' + s.split(/[?#]/)[0];
       keys[key] = true;
       return;
     }
@@ -1984,7 +2340,7 @@ function ghlQuoteFileKeys_(obj) {
     // File uploads from GHL have a stable URL. For integrations that omit
     // the URL, retain a useful de-duplication key from name + size + hint.
     const key = url
-      ? 'url:' + String(url)
+      ? 'url:' + String(url).split(/[?#]/)[0]
       : 'file:' + String(name || 'unknown') + '|' + String(size || '') + '|' + String(hint || '');
     keys[key] = true;
   };
@@ -2038,7 +2394,13 @@ function ghlQuoteFileKeys_(obj) {
 // Contracts endpoint. Documents are indexed by every contact reference the
 // API gives us because accounts differ on whether the reference is in links,
 // recipients, or a top-level contactId.
+// v2.15: the endpoint rejects limit > 21 (HTTP 422) — the old limit=100
+// killed the whole source. It now pages 20 documents at a time (the
+// documented params: locationId, limit, skip; the response carries the
+// real total) and the index is cached for the whole run.
 function ghlGetQuoteDocumentIndex_(m, locationId, summary) {
+  const runCache = ghlRunCache_();
+  if (runCache.docIndex[locationId]) return runCache.docIndex[locationId];
   const index = { byId: {}, byEmail: {}, byName: {}, total: 0 };
   if (!m || !m.API_TOKEN || !locationId) return index;
   const seen = {};
@@ -2063,24 +2425,29 @@ function ghlGetQuoteDocumentIndex_(m, locationId, summary) {
     if (v !== null && v !== undefined && String(v).trim()) add(index.byEmail, String(v).toLowerCase().trim(), doc);
   };
 
-  for (let page = 0; page < 20; page++) {
+  const DOC_LIMIT = 20;                        // API cap: 422 on limit > 21
+  const maxPages = Number(m.DOC_INDEX_MAX_PAGES || 100);
+  for (let page = 0; page < maxPages; page++) {
     let resp;
     try {
       resp = ghlGet_(m, '/proposals/document', 'v3', {
-        locationId: locationId, limit: 100, skip: page * 100
+        locationId: locationId, limit: DOC_LIMIT, skip: page * DOC_LIMIT
       });
     } catch (e) {
+      index.failed = true;
       if (summary) summary.problems.push('Momentum quote Documents API failed: ' + String(e));
       break;
     }
     if (resp.getResponseCode() !== 200) {
+      index.failed = true;
       if (summary) summary.problems.push('Momentum quote Documents API failed — HTTP ' +
         resp.getResponseCode() + ' — ' + ghlErrText_(resp));
       break;
     }
     let body;
-    try { body = JSON.parse(resp.getContentText()); } catch (eJ) { break; }
-    const docs = body.documents || [];
+    try { body = JSON.parse(resp.getContentText()); } catch (eJ) { index.failed = true; break; }
+    if (!Array.isArray(body.documents)) { index.failed = true; break; }
+    const docs = body.documents;
     docs.forEach(function (doc) {
       if (!doc || doc.deleted === true) return;
       const docText = [doc.name, doc.title, doc.subject, doc.type, doc.templateName]
@@ -2121,11 +2488,18 @@ function ghlGetQuoteDocumentIndex_(m, locationId, summary) {
         }
       });
     });
-    if (docs.length < 100 || (body.total !== undefined && page * 100 + docs.length >= Number(body.total))) break;
+    if (docs.length < DOC_LIMIT ||
+        (body.total !== undefined && page * DOC_LIMIT + docs.length >= Number(body.total))) break;
+    if (page === maxPages - 1) index.truncated = true;
     Utilities.sleep(200);
   }
+  runCache.docIndex[locationId] = index;
   if (summary && index.total) {
     summary.lines.push('Momentum Documents API: indexed ' + index.total + ' quote/proposal document(s).');
+  }
+  if (summary && index.truncated) {
+    summary.problems.push('Momentum quote Documents index stopped at ' + (maxPages * DOC_LIMIT) +
+      ' document(s) and more exist — quote counts may undercount.');
   }
   return index;
 }
@@ -2166,18 +2540,16 @@ function ghlCountLinkedQuoteDocuments_(o, contact, index) {
 
 // Was this opportunity won/changed in the current month? (uses the first
 // date field the CRM provides: won -> stage-change -> updated -> created)
-function ghlOppInMonth_(o, monthStartIso) {
+function ghlOppInMonth_(o, monthStartIso, toIso) {
   const fields = ['wonAt', 'won_at', 'lastStatusChangeAt', 'last_status_change_at',
-                  'lastStageChangeAt', 'last_stage_change_at',
-                  'updatedAt', 'updated_at', 'createdAt', 'created_at'];
+    'lastStageChangeAt', 'last_stage_change_at', 'updatedAt', 'updated_at', 'createdAt', 'created_at'];
   for (let i = 0; i < fields.length; i++) {
     const v = o[fields[i]];
     if (v === undefined || v === null || v === '') continue;
-    if (typeof v === 'string') return v >= monthStartIso;
-    if (typeof v === 'number') {
-      const ms = v > 2000000000 ? v : v * 1000;
-      return ms >= new Date(monthStartIso).getTime();
-    }
+    const n = /^\d+$/.test(String(v)) ? Number(v) : null;
+    const ms = n !== null ? (n > 2000000000 ? n : n * 1000) : new Date(v).getTime();
+    if (isNaN(ms)) continue;
+    return ms >= new Date(monthStartIso).getTime() && (!toIso || ms <= new Date(toIso).getTime());
   }
   return false;
 }
@@ -2415,6 +2787,23 @@ function fillTable_(doc, data, now, summary) {
       }
     }
 
+    // Reconcile point totals against the displayed agent rows, not one agent's target.
+    let earnedTotal = 0, possibleTotal = 0, pointsSeen = false;
+    for (let rr = 1; rr < table.getNumRows(); rr++) {
+      const label = normalizeName_(table.getCell(rr, col.agent === undefined ? 0 : col.agent).getText());
+      if (!label || label.indexOf('total') === 0) continue;
+      if (col.pointsEarned !== undefined && col.pointsPossible !== undefined) {
+        const e = parseNumber_(table.getCell(rr, col.pointsEarned).getText());
+        const p = parseNumber_(table.getCell(rr, col.pointsPossible).getText());
+        if (e !== null && p !== null) { earnedTotal += e; possibleTotal += p; pointsSeen = true; }
+      }
+    }
+    if (pointsSeen) {
+      setCell_(table, r, col.pointsEarned, trimNumber_(earnedTotal));
+      setCell_(table, r, col.pointsPossible, trimNumber_(possibleTotal));
+      setCell_(table, r, col.pct, possibleTotal > 0 ? (100 * earnedTotal / possibleTotal).toFixed(2) + '%' : '0%');
+    }
+
     // --- every other column is totaled from the CELLS themselves ----------
     // (exactly what the doc shows: plain numbers, comma numbers like
     // "21,897", "leads/quotes" cells; "Pending" is skipped)
@@ -2442,6 +2831,7 @@ function fillTable_(doc, data, now, summary) {
           return;
         }
         const n = Number(txt.replace(/[$,\s]/g, ''));
+        if (sc[1] === 'lq' && !isNaN(n)) { lqTotal.leads += n; lqTotal.seen = true; }
         if (!isNaN(n)) cellTotals[sc[0]] = (cellTotals[sc[0]] || 0) + n;
       });
     }
@@ -2615,25 +3005,22 @@ function ghlClosedDealsInWindow_(pipelineName, stageName, fromIso) {
   if (!m.API_TOKEN) throw 'Momentum API token missing';
   const locationId = ghlResolveLocationId_(m);
   if (!locationId) throw 'Location ID missing';
-  const pResp = ghlGet_(m, '/opportunities/pipelines', 'v3', { locationId: locationId });
-  if (pResp.getResponseCode() !== 200) throw 'pipelines HTTP ' + pResp.getResponseCode();
-  const pipelines = JSON.parse(pResp.getContentText()).pipelines || [];
+  const pipelines = ghlGetPipelines_(m, locationId);
   let pipe = null;
   pipelines.forEach(function (p) { if (ghlNorm_(p.name) === ghlNorm_(pipelineName)) pipe = p; });
   if (!pipe) throw 'pipeline "' + pipelineName + '" not found';
   let stageId = null;
   (pipe.stages || []).forEach(function (s) { if (ghlNorm_(s.name) === ghlNorm_(stageName)) stageId = s.id; });
   if (!stageId) throw 'stage "' + stageName + '" not found in ' + pipelineName;
-  const opps = [];
-  for (let page = 1; page <= 10; page++) {
-    const oResp = ghlGet_(m, '/opportunities/search', 'v3',
-      { locationId: locationId, pipelineId: pipe.id, status: 'all', limit: 100, page: page });
-    if (oResp.getResponseCode() !== 200) throw 'opportunities HTTP ' + oResp.getResponseCode();
-    const list = JSON.parse(oResp.getContentText()).opportunities || [];
-    opps.push.apply(opps, list);
-    if (list.length < 100) break;
-    Utilities.sleep(400);
+  // v2.15: stage + status are filtered server-side (the old call downloaded
+  // the whole pipeline and stopped at 10 pages — won deals beyond the 1000th
+  // record were silently missed).
+  const fetched = ghlFetchOpportunitiesAll_(m, locationId, pipe,
+    { stageId: stageId, status: 'won', maxPages: m.STAGE_FETCH_MAX_PAGES });
+  if (!fetched.complete) {
+    throw 'won-deal fetch incomplete (' + (fetched.note || 'pagination limit') + ')';
   }
+  const opps = fetched.opps;
   const seenIds = {};
   opps.forEach(function (o) { const uid = o.assignedTo || o.assigned_to || ''; if (uid) seenIds[uid] = true; });
   const users = (ghlGetUsers_(m, Object.keys(seenIds), locationId).users) || {};
@@ -2647,25 +3034,47 @@ function ghlClosedDealsInWindow_(pipelineName, stageName, fromIso) {
     }
     return agent;
   };
+  const contactCache = ghlRunCache_().contacts;
+  const contactFor_ = function (o) {
+    const contactId = o && (o.contactId || o.contact_id || o.contactID);
+    if (!contactId) return null;
+    if (Object.prototype.hasOwnProperty.call(contactCache, contactId)) {
+      return contactCache[contactId];
+    }
+    try {
+      const resp = ghlGet_(m, '/contacts/' + encodeURIComponent(contactId), '2021-07-28', {});
+      if (resp.getResponseCode() === 200) {
+        const body = JSON.parse(resp.getContentText());
+        contactCache[contactId] = body.contact || body;
+      } else {
+        contactCache[contactId] = null;
+      }
+    } catch (e) { contactCache[contactId] = null; }
+    Utilities.sleep(120);
+    return contactCache[contactId] || null;
+  };
   const out = [];
   opps.forEach(function (o) {
-    if ((o.pipelineStageId || o.pipeline_stage_id) !== stageId) return;
     if (String(o.status || '').toLowerCase() !== 'won') return;
     if (!ghlOppInMonth_(o, fromIso)) return;
     out.push({
       agent: agentFromUid_(o.assignedTo || o.assigned_to || '') || '',
       name: String(o.name || ''),
-      state: ghlDealState_(o)
+      // v2.15: the search response never embeds the contact, so the state
+      // is read from the contact record (shared per-run cache).
+      state: ghlDealState_(o, contactFor_(o))
     });
   });
   return out;
 }
 
-/* Best-effort US state (2 letters) from a GHL opportunity + its embedded
-   contact: contact.state, contact.addresses[], or any custom field whose
-   name/key mentions "state". Returns '' when nothing readable is found. */
-function ghlDealState_(o) {
-  const c = (o && o.contact) || {};
+/* Best-effort US state (2 letters) from a GHL opportunity + its contact
+   record: contact.state, contact.addresses[], or any custom field whose
+   name/key mentions "state". v2.15: the contact is passed in (fetched by
+   the caller, cached) because the search response never embeds it.
+   Returns '' when nothing readable is found. */
+function ghlDealState_(o, contact) {
+  const c = contact || (o && o.contact) || {};
   const tryVal = function (v) {
     if (v === null || v === undefined || v === '') return '';
     const s = String(v).toUpperCase().trim();
