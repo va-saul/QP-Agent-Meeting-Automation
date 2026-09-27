@@ -1,3 +1,33 @@
+// v2.21 — Docs & Files quotes read from ONE location-wide media index
+//            (the per-contact media query is rejected for location-scoped
+//            tokens: "grants access to location X but you're requesting...");
+//            files are attributed to contacts client-side via altType/altId.
+//            Stage names resolve by prefix too ("Dead" -> "Dead or Lost").
+// v2.20 — new quote source: the contact's Docs & Files panel (All /
+//            Internal / Sent / Received) via the Media Storage API, with
+//            carrier-name matching and version fallback.
+// v2.19 — Term Sheets: multi-stage mapping (Follow up + Dead) with the
+//            worked-this-month window — a deal that died mid-month after
+//            being worked still earned its term sheet (Twisted Express).
+// v2.18 — Lead/Ins Quotes: every lead worked this month counts as a LEAD
+//            (window 'active' = any activity in the month, matching the
+//            CRM's stage reports); quote documents remain the denominator.
+// v2.17 — Policies Bound / Premium Written count by Closed sale STAGE
+//            this month (status open or won; lost excluded) — two of
+//            September's four closed deals were still status 'open'.
+// v2.16 — mapping corrected to the CRM's own stage reports: Term Sheets
+//            and Lead/Ins Quotes count the WHOLE stage (a 'month' window
+//            dropped 5 of 9 factoring and 4 of 8 insurance Follow-up
+//            leads); Documents endpoint gets version fallback + honest
+//            failure reporting (a read failure is no longer reported as
+//            "no records at all").
+// v2.15.3 — per-pass failure-code counts (the bonus pass no longer shows
+//            cumulative codes, e.g. "HTTP 401 x5" for 1 new failure).
+// v2.15.2 — conversation attachments as a quote source (quotes emailed or
+//            texted through the CRM), multi-file custom-field fix, deep
+//            listMomentumStages lead dump.
+// v2.15.1 — contact-read diagnostics: HTTP status per failed lookup, v3
+//            fallback, Documents samples, per-pass bonus reporting.
 // v2.15 — Leads & Quotes accuracy: team list, quote-Documents API, deep pagination.
 /*******************************************************************************
  * QP TRUCKING SOLUTIONS — AGENT TRAINING MEETING AUTOMATION — ALL-IN-ONE CODE
@@ -19,6 +49,114 @@
  *        - Term Sheets / Quotes / Policies / Premium         -> Momentum CRM
  *        - % Achieved                                        -> calculated
  *   5. Emails a summary of what was filled and what needs a manual check.
+ *
+ * v2.20: DOCS & FILES PANEL QUOTES. The user's quote PDFs are NOT in
+ *   Documents & Contracts — they are in the contact's Docs & Files panel
+ *   (tabs All / Internal / Sent / Received; Internal = manual uploads).
+ *   New source: the Media Storage API (GET /medias/files, scope
+ *   medias.readonly) probed with the contact association (altType=contact
+ *   — undocumented but the same association the panel uses; v3 first,
+ *   2023-02-21 fallback). A file counts as a quote document when its NAME
+ *   mentions a configured carrier (Progressive, Geico, Canal, Cover
+ *   Badger, Cover Whale, Dynamic) or "quote". Order: opportunity/contact
+ *   custom-field files -> linked Documents & Contracts -> Docs & Files
+ *   panel -> conversation attachments -> carrier-name fallback. The
+ *   carrier list is now a shared helper (used by the Documents index too).
+ *   Failures are reported with the HTTP code and the medias.readonly fix,
+ *   per pass, exactly like contact/conversation failures.
+ *
+ * v2.19: TERM SHEETS = FOLLOW UP + DEAD, WORKED THIS MONTH. The user's
+ *   September mapping is 1 Daisy, 4 Ella, 1 Mark, 3 Matthew, 1 Todd (= 10,
+ *   the CRM report's rows) — which includes Twisted Express: created Sep
+ *   2025, worked and moved to Dead in Sep 2026. A column can now map to a
+ *   LIST of stages (PIPELINE_MAP stages: ['Follow up','Dead']); Term
+ *   Sheets migrates to stages Follow up + Dead with window 'active'
+ *   (worked this month). New-stage and stale leads stay excluded.
+ *
+ * v2.18: LEAD/INS QUOTES LEADS = THE LEADS BEING WORKED. The user supplied
+ *   the CRM's Follow-up report: 8 insurance leads this month (Daisy 3,
+ *   Ella 1, Mark 1, Matthew 3). Two fixes:
+ *   - a lead now counts as a LEAD even when no quote document is findable
+ *     (previously only leads with attachments counted — the Sep run showed
+ *     4/10 instead of 8 leads). The quote number stays "attached quote
+ *     documents found on those leads";
+ *   - new window 'active': a lead counts when ANY of its dates (created,
+ *     updated, stage/status change) falls in the month — the CRM's stage
+ *     reports include leads created earlier that were worked in the
+ *     period, but exclude stale ones (a whole-stage window had pulled in
+ *     an old Mark Brown lead that is not in the report). Term Sheets
+ *     stays whole-stage (user-confirmed 14).
+ *
+ * v2.17: CLOSED SALE = STAGE, NOT STATUS. The user's CRM shows 4 closed
+ *   insurance deals this month; the meeting table said 2 because the
+ *   mapping required status 'won' — and Darrance Johnson / Dwayne Terry
+ *   sit AT the Closed sale stage with status still 'open'. Policies Bound
+ *   and Premium Written now count every deal at the Closed sale stage
+ *   this month whose status is not 'lost' (mapping status '!lost';
+ *   getCfg_ migrates the old 'won' value). The Double-Incentive bonus
+ *   count follows the same rule; the Factoring-Won bonus and the
+ *   factoring cross-check stay won-only.
+ *
+ * v2.16: MAPPING CORRECTED TO THE CRM REPORTS (user supplied the CRM's own
+ *   Insurance/Factoring Follow-up and Won exports for September):
+ *   - Term Sheets and Lead/Ins Quotes now count every lead CURRENTLY in the
+ *     mapped stage. A stored 'month' window (first date found: wonAt /
+ *     lastStatusChangeAt / ... / createdAt) had silently dropped every
+ *     Follow-up lead not touched since Sep 1 — 5 of 9 factoring leads and
+ *     4 of 8 insurance leads were missing from the 092626 meeting table
+ *     (Term Sheets showed 7, the CRM has 9; only 4 of 8 quote leads were
+ *     even checked). getCfg_ migrates both columns to window 'all';
+ *     Policies Bound / Premium Written stay won-only-this-month (they
+ *     matched the CRM: 2 policies / 40,173 premium).
+ *   - Documents & Contracts (where the carrier-named quote proposals
+ *     live): the reader now falls back from API version v3 to 2021-07-28
+ *     when a response is non-200 or not the documented shape, accepts the
+ *     documents array under alternate keys, and a genuine read failure is
+ *     reported as a problem ("could not be read — HTTP x / unrecognized
+ *     response") instead of the misleading "no records at all".
+ *   - listMomentumStages dumps the Documents endpoint under BOTH versions
+ *     with the raw body when the shape is unrecognized.
+ *
+ * v2.15.3: PER-PASS FAILURE CODES — the bonus pass' problem lines now
+ *   count THIS pass' failures per HTTP code (the 092626 v2.15.2 run showed
+ *   "1 conversation lookup(s) failed (HTTP 401 x5)" — 1 new failure but the
+ *   cumulative code tally). Scope-fix hints also updated: editing a Private
+ *   Integration's scopes does NOT regenerate the token (GHL docs) — the
+ *   existing token keeps working, nothing to re-paste.
+ *
+ * v2.15.2: CONVERSATION QUOTES (after the 2nd v2.15.1 live run: contacts
+ *   read fine but NO files existed on them and Documents & Contracts was
+ *   empty — the quotes are emailed/texted PDFs that live on conversation
+ *   MESSAGES, which no source had looked at):
+ *   - new quote source: for a lead with no files and no linked document,
+ *     its conversations are scanned (GET /conversations/search?contactId=)
+ *     and attachments on email/SMS messages count as quote documents.
+ *     Call/voicemail recordings are NOT files and never count. Cached per
+ *     contact per run, own lookup budget (MAX_QUOTE_CONVERSATION_LOOKUPS,
+ *     default 200), failures reported with the HTTP code + the
+ *     conversations.readonly fix, exactly like contact reads;
+ *   - multi-file custom fields: GHL stores several upload URLs as ONE
+ *     comma-separated string — each URL now counts as its own file
+ *     (previously N files in one field counted as 1);
+ *   - listMomentumStages dumps, for every Lead/Ins Quotes lead: the
+ *     opportunity's custom fields, the contact's every custom field, and
+ *     the conversation scan result — one run now shows exactly where the
+ *     quotes live (or proves they are not in the CRM at all).
+ *
+ * v2.15.1: CONTACT DIAGNOSTICS (after the first v2.15 live run: every
+ *   contact lookup failed, so contact-file quotes stayed unknown):
+ *   - every failed contact read now reports its HTTP status in the email
+ *     (403/401 = the token lacks contacts.readonly — with the exact fix;
+ *     404 = deleted lead; 429 = rate limit) plus the first error body;
+ *   - GET /contacts/{id} retries once under API version "v3" when
+ *     "2021-07-28" fails (white-label deployments differ), 404 excepted;
+ *   - the quote-Documents index reports how many documents it SCANNED and
+ *     samples their names/types when none looked like quotes (so the
+ *     naming can be recognized and matched);
+ *   - the bonus pass reports its OWN contact failures (per-pass deltas)
+ *     instead of re-reporting the main pass' totals, and Double-Incentive
+ *     "no readable state" now says WHY (contact HTTP code);
+ *   - listMomentumStages dumps the Documents & Contracts first page too.
  *
  * v2.15: LEADS & QUOTES ACCURACY — the three CRM API breaks that froze the
  *   Lead/Ins Quotes (and Policies / Premium) columns are fixed:
@@ -343,15 +481,25 @@ const DEFAULT_CONFIG = {
     // Which CRM pipeline + stage (+ optional status) fills which doc column.
     // window: 'all' = whole board as of now, 'month' = only items touched this month.
     PIPELINE_MAP: {
-      'Term Sheets':     { pipeline: 'Factoring Prospect',     stage: 'Follow up',   status: '',     window: 'all' },
-      'Lead/Ins Quotes': { pipeline: 'Insurance Quote Needed', stage: 'Follow up',   status: '',     window: 'all' },
-      'Policies Bound':  { pipeline: 'Insurance Quote Needed', stage: 'Closed sale', status: 'won', window: 'month' },
-      'Premium Written': { pipeline: 'Insurance Quote Needed', stage: 'Closed sale', status: 'won', window: 'month' }
+      // v2.19: Follow up + Dead (a deal worked this month that then died
+      // still earned its term sheet), window 'active' = worked this month.
+      'Term Sheets':     { pipeline: 'Factoring Prospect',     stages: ['Follow up', 'Dead'], status: '', window: 'active' },
+      // window 'active' = leads worked this month (any date field in the
+      // month) — matches the CRM's Follow-up stage reports (v2.18).
+      'Lead/Ins Quotes': { pipeline: 'Insurance Quote Needed', stage: 'Follow up',   status: '',     window: 'active' },
+      // status '!lost' = any status except lost. A closed deal is often left
+      // status 'open' after the agent moves it to Closed sale (v2.17).
+      'Policies Bound':  { pipeline: 'Insurance Quote Needed', stage: 'Closed sale', status: '!lost', window: 'month' },
+      'Premium Written': { pipeline: 'Insurance Quote Needed', stage: 'Closed sale', status: '!lost', window: 'month' }
     },
     LEGACY_CARRIER_QUOTES: false, // opt in only if carrier mentions are your agreed quote metric
     QUOTE_CARRIERS: ['Progressive', 'Geico', 'Canal', 'Cover Badger', 'Cover Whale', 'Dynamic'],
     // v2.15 tuning (defaults are safe; no Dashboard field needed):
     MAX_QUOTE_CONTACT_LOOKUPS: 300,  // per run: contact records checked for quote files
+    QUOTE_CONVERSATION_ATTACHMENTS: true, // quotes emailed/texted to leads count as documents
+    MAX_QUOTE_CONVERSATION_LOOKUPS: 200,  // per run: conversation API calls for quote attachments
+    QUOTE_DOCS_FILES: true,               // contact Docs & Files panel (Internal/Sent/Received) counts
+    MAX_QUOTE_MEDIA_LOOKUPS: 100,         // per run: media-storage PAGES for the location-wide Docs & Files index
     DOC_INDEX_MAX_PAGES: 100,        // quote-Documents index pages (20 documents each)
     STAGE_FETCH_MAX_PAGES: 50,       // opportunities pages per pipeline/stage (100 each)
     STAGE_TO_COLUMN: {},            // legacy, unused
@@ -428,6 +576,36 @@ function getCfg_() {
     fixMap_('Term Sheets', 'pipeline', 'Factoring', 'Factoring Prospect');
     fixMap_('Policies Bound', 'stage', 'Closed', 'Closed sale');
     fixMap_('Premium Written', 'stage', 'Closed', 'Closed sale');
+    // v2.16: stage-count columns count the WHOLE stage. The CRM's own
+    // Follow-up reports include leads created in earlier months; a 'month'
+    // window dropped 5 of 9 factoring and 4 of 8 insurance Follow-up leads
+    // from the 092626 meeting. User-confirmed 092726. Policies/Premium stay
+    // 'month' (won this month) — they matched the CRM Won report.
+    // v2.19: Term Sheets = Follow up + Dead worked this month (the CRM's
+    // Sep report counts a deal that was worked and then died — Twisted
+    // Express). User-confirmed 092726: 1 Daisy, 4 Ella, 1 Mark, 3 Matthew,
+    // 1 Todd.
+    if (pm['Term Sheets']) {
+      if (pm['Term Sheets'].window === 'month' || pm['Term Sheets'].window === 'all') {
+        pm['Term Sheets'].window = 'active';
+      }
+      if (!pm['Term Sheets'].stages || !pm['Term Sheets'].stages.length) {
+        pm['Term Sheets'].stages = ['Follow up', 'Dead'];
+      }
+    }
+    // v2.18: Lead/Ins leads = the leads WORKED this month (the CRM's own
+    // Follow-up report population), not the whole board and not
+    // created-this-month only. User-confirmed 092726.
+    if (pm['Lead/Ins Quotes'] &&
+        (pm['Lead/Ins Quotes'].window === 'month' || pm['Lead/Ins Quotes'].window === 'all')) {
+      pm['Lead/Ins Quotes'].window = 'active';
+    }
+    // v2.17: a closed deal is AT the Closed sale stage — its status is often
+    // still 'open' (2 of September's 4 closed deals were). Count the stage,
+    // exclude only 'lost'. User-confirmed 092726.
+    ['Policies Bound', 'Premium Written'].forEach(function (col) {
+      if (pm[col] && pm[col].status === 'won') pm[col].status = '!lost';
+    });
   }
   // v2.11: Points Possible counts EVERY working day so far this month
   // (incl. today) — user-confirmed rule.
@@ -1660,6 +1838,18 @@ function ghlFetchOpportunitiesAll_(m, locationId, pipeline, opts) {
   return { opps: [], complete: false, note: 'unreachable' };
 }
 
+/* Per-pass failure-code deltas: {x403: 2} minus the pass-start snapshot,
+   keeping only codes that occurred THIS pass (the bonus pass reports its
+   own failures, not the main pass' cumulative tally). */
+function ghlFailCodeDeltas_(current, start) {
+  const deltas = {};
+  Object.keys(current || {}).forEach(function (k) {
+    const d = Number(current[k]) - Number((start || {})[k] || 0);
+    if (d > 0) deltas[k] = d;
+  });
+  return deltas;
+}
+
 function fetchMomentumApi_(fromIso, toIso, data, summary, forceWindow) {
   const CONFIG = getCfg_();
   const m = CONFIG.MOMENTUM;
@@ -1706,26 +1896,42 @@ function fetchMomentumApi_(fromIso, toIso, data, summary, forceWindow) {
       (p.stages || []).forEach(function (s) { stageIds[ghlNorm_(s.name)] = s.id; });
 
       // which stage/status combos does the mapping need from this pipeline?
+      // v2.19: a column may map to a LIST of stages (Term Sheets = Follow
+      // up + Dead) — one combo per stage, de-duplicated across columns.
       const combos = {};
       Object.keys(map).forEach(function (col) {
         const cfg = map[col] || {};
         if (ghlNorm_(cfg.pipeline || '') !== ghlNorm_(pn)) return;
-        const stageKey = ghlNorm_(cfg.stage || '');
-        const statusKey = String(cfg.status || '').toLowerCase();
-        if (!combos[stageKey + '/' + statusKey]) {
-          combos[stageKey + '/' + statusKey] = { stage: cfg.stage || '', status: statusKey };
-        }
+        ghlMappingStages_(cfg).forEach(function (st) {
+          const stageKey = ghlNorm_(st || '');
+          const statusKey = String(cfg.status || '').toLowerCase();
+          if (!combos[stageKey + '/' + statusKey]) {
+            combos[stageKey + '/' + statusKey] = { stage: st || '', status: statusKey };
+          }
+        });
       });
 
       const unionById = {};
       const union = [];
+      const fuzzyStages = {};               // v2.21: report each fuzzy match once
       Object.keys(combos).forEach(function (ck) {
         const cb = combos[ck];
-        const stageId = cb.stage ? (stageIds[ghlNorm_(cb.stage)] || '') : '';
+        // v2.21: forgiving stage resolution ("Dead" -> "Dead or Lost")
+        const stageRes = cb.stage ? ghlResolveStageName_(p.stages, cb.stage)
+                                  : { id: '', fuzzy: false, actual: '', ambiguous: '' };
+        if (cb.stage && stageRes.fuzzy && !fuzzyStages[ghlNorm_(cb.stage)]) {
+          fuzzyStages[ghlNorm_(cb.stage)] = true;
+          summary.lines.push('Momentum: stage "' + cb.stage + '" matched the CRM stage "' +
+            stageRes.actual + '" in "' + p.name + '" — update Settings -> Momentum to the exact name if a different stage was meant.');
+        }
+        const stageId = cb.stage ? stageRes.id : '';
+        // '!lost' is a client-side rule (any status except lost) — the API
+        // only accepts a single concrete status, so fetch the whole stage.
         const res = ghlFetchOpportunitiesAll_(m, locationId, p,
-          { stageId: stageId, status: cb.status, maxPages: m.STAGE_FETCH_MAX_PAGES });
+          { stageId: stageId, status: cb.status === '!lost' ? '' : cb.status,
+            maxPages: m.STAGE_FETCH_MAX_PAGES });
         const comboLabel = ' (' + p.name + (cb.stage ? ' / ' + cb.stage : '') +
-          (cb.status ? ' / ' + cb.status : '') + ').';
+          (cb.status === '!lost' ? ' / not lost' : (cb.status ? ' / ' + cb.status : '')) + ').';
         if (res.notice) summary.lines.push('Momentum: ' + res.notice + comboLabel);
         if (res.note) summary.problems.push('Momentum: ' + res.note + comboLabel);
         oppsByKey[ghlNorm_(pn) + '|' + ghlNorm_(cb.stage) + '|' + cb.status] =
@@ -1769,33 +1975,96 @@ function fetchMomentumApi_(fromIso, toIso, data, summary, forceWindow) {
     const validColumns = {};
     let unattributed = 0, anyQuoteInfo = false, noQuoteSkipped = 0, quoteLookupErrors = 0;
     let quoteDocumentLeads = 0, quoteDocumentCount = 0, contactDocumentsRead = 0;
+    const windowSkipped = {};                     // v2.18/19: leads not touched in the window, per column
     let skippedUnassigned = 0;
     const skippedNonAgent = {};
     // Shared contact cache (run-level): the bonus pass reuses every contact
     // record the main pass already read, and the lookup budget is per run.
     const contactCache = ghlRunCache_().contacts;
+    // Per-pass snapshot — the bonus pass must report ITS OWN failures, not
+    // re-report the main pass' (the shared counters are cumulative).
+    const statsAtStart = contactCache.__stats
+      ? { fails: contactCache.__stats.fails, skips: contactCache.__stats.skips,
+          convFails: contactCache.__stats.convFails, convSkips: contactCache.__stats.convSkips,
+          convThreads: contactCache.__stats.convThreads,
+          convShapeNote: contactCache.__stats.convShapeNote,
+          mediaFails: contactCache.__stats.mediaFails, mediaSkips: contactCache.__stats.mediaSkips,
+          mediaContacts: contactCache.__stats.mediaContacts,
+          mediaShapeNote: contactCache.__stats.mediaShapeNote,
+          mediaPages: contactCache.__stats.mediaPages,
+          mediaIndexed: contactCache.__stats.mediaIndexed,
+          mediaContactFiles: contactCache.__stats.mediaContactFiles,
+          mediaCapped: contactCache.__stats.mediaCapped,
+          failCodes: Object.assign({}, contactCache.__stats.failCodes),
+          convFailCodes: Object.assign({}, contactCache.__stats.convFailCodes),
+          mediaFailCodes: Object.assign({}, contactCache.__stats.mediaFailCodes) }
+      : { fails: 0, skips: 0, convFails: 0, convSkips: 0, convThreads: 0, convShapeNote: '',
+          mediaFails: 0, mediaSkips: 0, mediaContacts: 0, mediaShapeNote: '',
+          mediaPages: 0, mediaIndexed: 0, mediaContactFiles: 0, mediaCapped: 0,
+          failCodes: {}, convFailCodes: {}, mediaFailCodes: {} };
     const unknownIds = {};
     Object.keys(map).forEach(function (col) {
       const cfg = map[col];
       if (!cfg || !cfg.pipeline) return;
       const entry = oppsByPipeline[cfg.pipeline];
       if (!entry) return;
-      const stageId = cfg.stage ? (entry.stages[ghlNorm_(cfg.stage)] || null) : null;
-      if (cfg.stage && !stageId) {
-        summary.problems.push('Momentum: stage "' + cfg.stage + '" was not found in pipeline "' + cfg.pipeline +
-          '". Stages there: ' + (entry.pipeline.stages || []).map(function (s) { return s.name; }).join(', '));
-        return;
-      }
+      // v2.19: multi-stage columns. Every mapped stage must resolve to an
+      // id; a missing stage is reported and skipped, and the column only
+      // freezes when NO stage resolved (single-stage columns behave exactly
+      // as before).
+      const stageNames = ghlMappingStages_(cfg);
+      const stageIdSet = {};
+      let stagesFound = 0;
+      stageNames.forEach(function (sn) {
+        if (!sn) { stagesFound++; return; }        // '' = whole pipeline
+        // v2.21: forgiving resolution — exact name first, then a unique
+        // prefix ("Dead" -> "Dead or Lost").
+        const sr = ghlResolveStageName_(entry.pipeline.stages, sn);
+        if (sr.id) { stageIdSet[sr.id] = true; stagesFound++; return; }
+        summary.problems.push('Momentum: stage "' + sn + '" was not found in pipeline "' + cfg.pipeline +
+          '" for ' + col + '.' +
+          (sr.ambiguous
+            ? ' It matches SEVERAL stages: ' + sr.ambiguous + ' — use the exact name in Settings -> Momentum.'
+            : ' Stages there: ' +
+              (entry.pipeline.stages || []).map(function (s) { return s.name; }).join(', ')));
+      });
+      if (!stagesFound) return;                    // nothing usable — column incomplete
       // v2.15: each column reads its own pipeline/stage/status fetch result.
-      const combo = oppsByKey[ghlNorm_(cfg.pipeline) + '|' + ghlNorm_(cfg.stage || '') + '|' +
-        String(cfg.status || '').toLowerCase()];
-      if (!combo) return;
-      if (!combo.complete) return;   // reported below, once, per column
+      // v2.19: union of the results for every mapped stage (id-deduplicated
+      // — the whole-pipeline fallback can serve several stages at once).
+      const statusKey = String(cfg.status || '').toLowerCase();
+      const colOpps = [];
+      const colSeen = {};
+      let colComplete = true;
+      stageNames.forEach(function (sn) {
+        const combo = oppsByKey[ghlNorm_(cfg.pipeline) + '|' + ghlNorm_(sn || '') + '|' + statusKey];
+        if (!combo || !combo.complete) { colComplete = false; return; }
+        (combo.opps || []).forEach(function (o) {
+          const id = String(o.id || o._id || '');
+          if (id) { if (colSeen[id]) return; colSeen[id] = true; }
+          colOpps.push(o);
+        });
+      });
+      if (!colComplete) return;   // reported below, once, per column
       validColumns[col] = true;
-      combo.opps.forEach(function (o) {
-        if (stageId && (o.pipelineStageId || o.pipeline_stage_id) !== stageId) return;
-        if (cfg.status && String(o.status || '').toLowerCase() !== String(cfg.status).toLowerCase()) return;
+      colOpps.forEach(function (o) {
+        const sid = String(o.pipelineStageId || o.pipeline_stage_id || '');
+        if (Object.keys(stageIdSet).length && !stageIdSet[sid]) return;
+        const oppStatus = String(o.status || '').toLowerCase();
+        if (cfg.status === '!lost') {
+          if (oppStatus === 'lost') return;           // v2.17: stage-based, lost excluded
+        } else if (cfg.status && oppStatus !== String(cfg.status).toLowerCase()) {
+          return;
+        }
         if ((cfg.window === 'month' || forceWindow) && monthStartIso && !ghlOppInMonth_(o, monthStartIso, toIso)) return;
+        // v2.18: window 'active' = the lead was worked during the window
+        // (any date field inside it). Used for Lead/Ins Quotes so the lead
+        // population matches the CRM's Follow-up stage reports: leads
+        // created earlier but still worked count; stale leads do not.
+        if (cfg.window === 'active' && monthStartIso && !ghlOppActiveInMonth_(o, monthStartIso, toIso)) {
+          windowSkipped[col] = (windowSkipped[col] || 0) + 1;
+          return;
+        }
         const uid = o.assignedTo || o.assigned_to || '';
         let agentName = agentByGhlId_(uid);
         if (!agentName && users[uid]) {
@@ -1853,13 +2122,13 @@ function fetchMomentumApi_(fromIso, toIso, data, summary, forceWindow) {
           } else if (quoteResult.carrierQuotes > 0) {
             anyQuoteInfo = true;
           }
-          if (q > 0) {
-            if (!c[col]) c[col] = { leads: 0, quotes: 0 };
-            c[col].leads++;
-            c[col].quotes += q;
-          } else {
-            noQuoteSkipped++;
-          }
+          // v2.18: EVERY lead in the window counts as a lead — one being
+          // worked is a lead even when its quote document is not findable.
+          // The attached documents are the quote number (0 when none found).
+          if (!c[col]) c[col] = { leads: 0, quotes: 0 };
+          c[col].leads++;
+          c[col].quotes += q;
+          if (q === 0) noQuoteSkipped++;
         } else {
           c[col] = (c[col] || 0) + 1;
         }
@@ -1884,7 +2153,7 @@ function fetchMomentumApi_(fromIso, toIso, data, summary, forceWindow) {
         if (!validColumns[col]) return;
         const v = counts[agentName][col];
         if (col === 'Lead/Ins Quotes') {
-          data[agentName].cols[col] = v.quotes > 0 ? (v.leads + '/' + v.quotes) : String(v.leads);
+          data[agentName].cols[col] = v.leads + '/' + v.quotes;   // v2.18: leads/quotes, always
         } else if (col === 'Premium Written') {
           // policy sold but the CRM has no premium amount -> "Pending", not 0
           const policies = (counts[agentName]['Policies Bound'] || 0);
@@ -1926,10 +2195,31 @@ function fetchMomentumApi_(fromIso, toIso, data, summary, forceWindow) {
       return cc + ': ' + colTotals[cc];
     });
     summary.lines.push('Momentum totals: ' + (totParts.join(' | ') || 'nothing counted') + '.');
-    if (quoteDocumentLeads || quoteDocumentCount || contactDocumentsRead) {
+    const qStats = contactCache.__stats ||
+      { fails: 0, skips: 0, max: 0, failCodes: {}, failSample: '',
+        convFails: 0, convSkips: 0, convMax: 0, convFailCodes: {}, convFailSample: '',
+        convThreads: 0, convShapeNote: '',
+        mediaFails: 0, mediaSkips: 0, mediaMax: 0, mediaFailCodes: {}, mediaFailSample: '',
+        mediaContacts: 0, mediaShapeNote: '',
+        mediaPages: 0, mediaIndexed: 0, mediaContactFiles: 0, mediaCapped: 0 };
+    const failsThisPass = qStats.fails - statsAtStart.fails;
+    const skipsThisPass = qStats.skips - statsAtStart.skips;
+    const convFailsThisPass = qStats.convFails - statsAtStart.convFails;
+    const convSkipsThisPass = qStats.convSkips - statsAtStart.convSkips;
+    const convThreadsThisPass = qStats.convThreads - statsAtStart.convThreads;
+    const mediaFailsThisPass = qStats.mediaFails - statsAtStart.mediaFails;
+    const mediaSkipsThisPass = qStats.mediaSkips - statsAtStart.mediaSkips;
+    const mediaContactsThisPass = qStats.mediaContacts - statsAtStart.mediaContacts;
+    const mediaPagesThisPass = qStats.mediaPages - statsAtStart.mediaPages;
+    if (quoteDocumentLeads || quoteDocumentCount || contactDocumentsRead || convThreadsThisPass ||
+        mediaContactsThisPass) {
+      const qp = [];
+      if (contactDocumentsRead) qp.push(contactDocumentsRead + ' contact record(s) checked');
+      if (mediaContactsThisPass) qp.push(mediaContactsThisPass + ' Docs & Files folder(s) scanned');
+      if (convThreadsThisPass) qp.push(convThreadsThisPass + ' conversation thread(s) scanned');
       summary.lines.push('Momentum quote documents: ' + quoteDocumentLeads + ' lead(s) / ' +
         quoteDocumentCount + ' attached quote document(s)' +
-        (contactDocumentsRead ? ' (' + contactDocumentsRead + ' contact record(s) checked).' : '.'));
+        (qp.length ? ' (' + qp.join(', ') + ').' : '.'));
     }
     // v2.15: transparent attribution — what was excluded and why.
     const skippedNon = Object.keys(skippedNonAgent).map(function (k) {
@@ -1940,16 +2230,94 @@ function fetchMomentumApi_(fromIso, toIso, data, summary, forceWindow) {
         (skippedNon.length ? skippedNon.join(', ') + '; ' : '') +
         skippedUnassigned + ' unassigned deal(s) excluded (owners are not doc agents).');
     }
-    const qStats = contactCache.__stats || { fails: 0, skips: 0, max: 0 };
-    if (qStats.fails || quoteLookupErrors) {
-      summary.problems.push('Momentum: ' + qStats.fails + ' contact lookup(s) failed' +
+    if (failsThisPass > 0 || quoteLookupErrors) {
+      // v2.15.3: per-pass code counts — the bonus pass must not re-report
+      // the main pass' failures ("x5" for one new failure confused the
+      // 092626 run read-out).
+      const codeDeltas = ghlFailCodeDeltas_(qStats.failCodes, statsAtStart.failCodes);
+      const codes = Object.keys(codeDeltas).map(function (k) {
+        return 'HTTP ' + k.substring(1) + ' x' + codeDeltas[k];
+      }).join(', ');
+      let hint = '';
+      if (codeDeltas.x403 || codeDeltas.x401) {
+        hint = ' 403/401 = the Private Integration token cannot read contacts. Fix: Momentum -> Settings -> Private Integrations -> edit the QP integration -> select the Contacts / View scope -> Update. If this error persists on the next run, the token predates the scope: click Rotate (or create a new integration with ALL scopes), copy the new token, and paste it into Dashboard -> Settings -> Momentum.';
+      } else if (codeDeltas.x404) {
+        hint = ' 404 = those contact records no longer exist (deleted leads).';
+      } else if (codeDeltas.x429) {
+        hint = ' 429 = rate limit — re-running in a few minutes usually fixes it.';
+      }
+      summary.problems.push('Momentum: ' + failsThisPass + ' contact lookup(s) failed' +
+        (codes ? ' (' + codes + ')' : '') +
         (quoteLookupErrors ? ' and ' + quoteLookupErrors + ' quote lookup error(s)' : '') +
-        ' — Lead/Ins Quotes may undercount; re-running in a few minutes usually fixes it.');
+        ' — Lead/Ins Quotes may undercount.' + hint +
+        (qStats.failSample ? ' First error: ' + String(qStats.failSample).substring(0, 120) : ''));
     }
-    if (qStats.skips) {
-      summary.problems.push('Momentum: contact-file check skipped for ' + qStats.skips +
+    if (skipsThisPass > 0) {
+      summary.problems.push('Momentum: contact-file check skipped for ' + skipsThisPass +
         ' lead(s) — lookup budget of ' + qStats.max +
         ' reached — Lead/Ins Quotes may undercount.');
+    }
+    // v2.15.2: conversation-scan failures get the same treatment as contact
+    // failures — the HTTP code plus the exact remedy in the morning email.
+    if (convFailsThisPass > 0) {
+      const convCodeDeltas = ghlFailCodeDeltas_(qStats.convFailCodes, statsAtStart.convFailCodes);
+      const convCodes = Object.keys(convCodeDeltas).map(function (k) {
+        return 'HTTP ' + k.substring(1) + ' x' + convCodeDeltas[k];
+      }).join(', ');
+      let convHint = '';
+      if (convCodeDeltas.x403 || convCodeDeltas.x401) {
+        convHint = ' 403/401 = the Private Integration token cannot read conversations. Fix: Momentum -> Settings -> Private Integrations -> edit the QP integration -> tick Conversations / View AND Conversation Messages / View -> Update. If this error persists on the next run, the token predates the scope: click Rotate (or create a new integration with ALL scopes), copy the new token, and paste it into Dashboard -> Settings -> Momentum.';
+      } else if (convCodeDeltas.x429) {
+        convHint = ' 429 = rate limit — re-running in a few minutes usually fixes it.';
+      }
+      summary.problems.push('Momentum: ' + convFailsThisPass + ' conversation lookup(s) failed' +
+        (convCodes ? ' (' + convCodes + ')' : '') +
+        ' — quotes emailed or texted through the CRM could not be counted.' + convHint +
+        (qStats.convFailSample ? ' First error: ' + String(qStats.convFailSample).substring(0, 120) : ''));
+    }
+    if (convSkipsThisPass > 0) {
+      summary.problems.push('Momentum: conversation scan skipped for ' + convSkipsThisPass +
+        ' lead(s) — conversation lookup budget of ' + qStats.convMax +
+        ' reached — Lead/Ins Quotes may undercount.');
+    }
+    if (qStats.convShapeNote && qStats.convShapeNote !== statsAtStart.convShapeNote) {
+      summary.lines.push('Momentum: the conversations endpoint answered with an unrecognized ' +
+        'shape — emailed/texted quote attachments may have been missed. First response: ' +
+        String(qStats.convShapeNote).substring(0, 120));
+    }
+    // v2.20/21: Docs & Files panel failures get the same treatment.
+    if (mediaFailsThisPass > 0) {
+      const mediaCodeDeltas = ghlFailCodeDeltas_(qStats.mediaFailCodes, statsAtStart.mediaFailCodes);
+      const mediaCodes = Object.keys(mediaCodeDeltas).map(function (k) {
+        return 'HTTP ' + k.substring(1) + ' x' + mediaCodeDeltas[k];
+      }).join(', ');
+      let mediaHint = '';
+      if (/grants access to location/i.test(String(qStats.mediaFailSample || ''))) {
+        mediaHint = ' The token belongs to a DIFFERENT location than the one configured — Settings -> Momentum: clear the Location ID, run listMomentumStages (toolbox) once to auto-detect it, then re-run.';
+      } else if (mediaCodeDeltas.x403 || mediaCodeDeltas.x401) {
+        mediaHint = ' 403/401 = the Private Integration token cannot read the media storage. Fix: edit the QP integration -> select Media Storage / View (medias.readonly) -> Update; if it persists, Rotate the token (or create a new integration with ALL scopes) and paste the new token into Dashboard -> Settings -> Momentum.';
+      } else if (mediaCodeDeltas.x429) {
+        mediaHint = ' 429 = rate limit — re-running in a few minutes usually fixes it.';
+      }
+      summary.problems.push('Momentum: ' + mediaFailsThisPass + ' Docs & Files lookup(s) failed' +
+        (mediaCodes ? ' (' + mediaCodes + ')' : '') +
+        ' — files uploaded to the contact\u2019s Docs & Files panel could not be counted.' + mediaHint +
+        (qStats.mediaFailSample ? ' First error: ' + String(qStats.mediaFailSample).substring(0, 120) : ''));
+    }
+    if (mediaPagesThisPass > 0) {
+      summary.lines.push('Momentum Docs & Files: ' + qStats.mediaIndexed + ' file(s) read from ' +
+        'the CRM\u2019s media storage (' + qStats.mediaContactFiles + ' attached to contacts)' +
+        (qStats.mediaCapped ? ' — stopped early at the page/budget cap; if the CRM holds more files, raise MAX_QUOTE_MEDIA_LOOKUPS.' : '.'));
+    }
+    if (mediaSkipsThisPass > 0) {
+      summary.problems.push('Momentum: Docs & Files scan skipped for ' + mediaSkipsThisPass +
+        ' lead(s) — Docs & Files lookup budget of ' + qStats.mediaMax +
+        ' reached — Lead/Ins Quotes may undercount.');
+    }
+    if (qStats.mediaShapeNote && qStats.mediaShapeNote !== statsAtStart.mediaShapeNote) {
+      summary.lines.push('Momentum: the Docs & Files (media storage) response was not in the ' +
+        'expected shape — panel files may have been missed. First response: ' +
+        String(qStats.mediaShapeNote).substring(0, 120));
     }
     if (unattributed) {
       const idList = Object.keys(unknownIds).map(function (id) {
@@ -1961,12 +2329,28 @@ function fetchMomentumApi_(fromIso, toIso, data, summary, forceWindow) {
         'Settings -> Agents -> their Momentum user ID box.');
     }
     if (noQuoteSkipped) {
-      summary.lines.push('Momentum: ' + noQuoteSkipped + ' Follow-Up lead(s) NOT counted in Lead/Ins Quotes ' +
-        '— no quote document or legacy carrier quote was found on them.');
+      summary.lines.push('Momentum: ' + noQuoteSkipped + ' Follow-Up lead(s) counted as LEADS with no ' +
+        'findable quote document (their quote number is 0) — if quotes are attached in the CRM, run ' +
+        'listMomentumStages (toolbox) so the attachment can be wired up.');
     }
+    Object.keys(windowSkipped).forEach(function (col) {
+      if (col === 'Lead/Ins Quotes') {
+        summary.lines.push('Momentum: ' + windowSkipped[col] + ' Follow-Up lead(s) not touched since ' +
+          String(fromIso || '').substring(0, 10) + ' were EXCLUDED from Lead/Ins Quotes (stale leads). ' +
+          'If one of them should count, it needs activity this month or tell your assistant.');
+      } else {
+        summary.lines.push('Momentum: ' + windowSkipped[col] + ' lead(s) not touched since ' +
+          String(fromIso || '').substring(0, 10) + ' were EXCLUDED from ' + col + ' (stale leads).');
+      }
+    });
     if (!anyQuoteInfo) {
-      summary.lines.push('Momentum: quote documents/carrier details were not found on the opportunities or contacts. ' +
-        'Run listMomentumStages (toolbox) and send the output so quote counting can be wired to the exact field.');
+      const st = contactCache.__stats;
+      summary.lines.push('Momentum: quote documents/carrier details were not found on the opportunities, ' +
+        'contacts, or conversation threads' +
+        (st && st.fails ? ' (' + st.fails + ' contact record(s) could NOT be read — see the contact error above)' : '') +
+        (st && st.convFails ? ' (' + st.convFails + ' conversation lookup(s) failed — see the conversation error above)' : '') +
+        '. If quotes are visible in the CRM, run listMomentumStages (toolbox) and send the output so ' +
+        'quote counting can be wired to the exact field.');
     }
 
     // ---- cross-check: factoring deals WON this month (compare with the
@@ -1996,8 +2380,428 @@ function fetchMomentumApi_(fromIso, toIso, data, summary, forceWindow) {
   }
 }
 
+/* Raw single-contact fetch with API-version fallback. GET /contacts/{id}
+   exists under BOTH '2021-07-28' and 'v3'; if one misbehaves (white-label
+   deployments differ) the other is tried. A 404 is final — no retry.
+   Returns { contact, code, err } — contact is null when it could not be
+   read, code is the last HTTP status (200, 403, 404, -1 transport error). */
+function ghlFetchContact_(m, contactId) {
+  const versions = ['2021-07-28', 'v3'];
+  let lastCode = 0;
+  let lastBody = '';
+  for (let i = 0; i < versions.length; i++) {
+    let resp;
+    try {
+      resp = ghlGet_(m, '/contacts/' + encodeURIComponent(contactId), versions[i], {});
+    } catch (e) {
+      lastCode = -1;
+      lastBody = String(e).substring(0, 100);
+      continue;
+    }
+    const code = resp.getResponseCode();
+    if (code === 200) {
+      try {
+        const body = JSON.parse(resp.getContentText());
+        return { contact: (body.contact || body) || null, code: 200, err: '' };
+      } catch (eJ) {
+        lastCode = -2;
+        lastBody = 'invalid JSON response';
+        continue;
+      }
+    }
+    lastCode = code;
+    lastBody = String(resp.getContentText() || '').substring(0, 100);
+    if (code === 404) break;          // the contact really is not there
+  }
+  return { contact: null, code: lastCode, err: lastBody };
+}
+
+/* Shared per-run quote-lookup budget block on the contact cache. The
+   contact reads, the Docs & Files scans and the conversation scans each
+   draw from here — with SEPARATE budgets: they hit different endpoints
+   and different rate limits. */
+function ghlQuoteStats_(ctx, m) {
+  if (!ctx.__stats) {
+    const budget = Number((m && m.MAX_QUOTE_CONTACT_LOOKUPS) || 300);
+    const convBudget = Number((m && m.MAX_QUOTE_CONVERSATION_LOOKUPS) || 200);
+    const mediaBudget = Number((m && m.MAX_QUOTE_MEDIA_LOOKUPS) || 100);
+    ctx.__stats = {
+      left: budget, max: budget, fails: 0, skips: 0,
+      failCodes: {}, failSample: '',
+      convLeft: convBudget, convMax: convBudget, convFails: 0, convSkips: 0,
+      convFailCodes: {}, convFailSample: '', convThreads: 0, convShapeNote: '',
+      mediaLeft: mediaBudget, mediaMax: mediaBudget, mediaFails: 0, mediaSkips: 0,
+      mediaFailCodes: {}, mediaFailSample: '', mediaContacts: 0, mediaShapeNote: '',
+      mediaPages: 0, mediaIndexed: 0, mediaContactFiles: 0, mediaCapped: 0
+    };
+  }
+  return ctx.__stats;
+}
+
+/* Carrier-name matcher built from Settings (QUOTE_CARRIERS). Quote files are
+   NAMED after carriers in this CRM ("Progressive", "Geico", "Cover Whale").
+   Used by both the Documents & Contracts index and the Docs & Files panel
+   scan so one config drives every source. */
+function ghlCarrierRegex_(m) {
+  const carriers = (m && m.QUOTE_CARRIERS && m.QUOTE_CARRIERS.length)
+    ? m.QUOTE_CARRIERS
+    : ['Progressive', 'Geico', 'Canal', 'Cover Badger', 'Cover Whale', 'Dynamic'];
+  return new RegExp(carriers.map(function (c) {
+    return String(c).trim().replace(/[.*+?^${}()|[\]\\]/g, '\\$&').replace(/\s+/g, '\\s*');
+  }).join('|'), 'i');
+}
+
+/* Quote files that were EMAILED or TEXTED to a lead never appear on the
+   contact record or in Documents & Contracts — they are attachments on the
+   conversation's messages. Scans a contact's conversations (most recent
+   first, capped) and returns:
+     { count, threads, messages, fail, code, err, sample, skipped, shapeNote }
+   - count      attachment URLs on email/SMS messages (deduplicated). Call
+                and voicemail recordings also arrive as attachments and are
+                deliberately EXCLUDED — they are calls, not quote files.
+   - fail/code  the conversations endpoint could not be read (403 usually
+                means the token lacks conversations.readonly)
+   - shapeNote  HTTP 200 but an unrecognized body — set when the endpoint
+                answered without a conversations array
+   Cached per contact for the whole run ('conv:<id>' keys live beside the
+   contact records in the same cache object and cannot collide with ids). */
+function ghlConversationAttachments_(m, locationId, contactId, ctx) {
+  const cache = ctx || {};
+  const cacheKey = 'conv:' + contactId;
+  if (Object.prototype.hasOwnProperty.call(cache, cacheKey)) return cache[cacheKey];
+  const st = ghlQuoteStats_(cache, m);
+  const out = { count: 0, threads: 0, messages: 0, fail: false, code: 0,
+                err: '', sample: '', skipped: false, shapeNote: '' };
+  if (!m || !m.API_TOKEN || !locationId || !contactId ||
+      m.QUOTE_CONVERSATION_ATTACHMENTS === false) {
+    cache[cacheKey] = out;
+    return out;
+  }
+  if (st.convLeft > 0) {
+    st.convLeft--;
+  } else {
+    st.convSkips++;
+    out.skipped = true;
+    cache[cacheKey] = out;
+    return out;
+  }
+
+  // ---- the contact's conversations (most recent first) ----
+  let conversations = null;
+  try {
+    let resp = ghlGet_(m, '/conversations/search', '2021-04-15',
+      { locationId: locationId, contactId: contactId, limit: 10 });
+    if (resp.getResponseCode() !== 200) {
+      // white-label builds differ on the version this endpoint lives under
+      const retry = ghlGet_(m, '/conversations/search', '2021-07-28',
+        { locationId: locationId, contactId: contactId, limit: 10 });
+      if (retry.getResponseCode() === 200) resp = retry;
+    }
+    const code = resp.getResponseCode();
+    if (code !== 200) {
+      out.fail = true;
+      out.code = code;
+      out.err = String(resp.getContentText() || '').substring(0, 100);
+      cache[cacheKey] = out;
+      return out;
+    }
+    const body = JSON.parse(resp.getContentText());
+    if (!body || !Array.isArray(body.conversations)) {
+      // 200 but not the documented shape — do not fail the run over it, but
+      // leave a note so the morning email can say the scan may have missed.
+      out.shapeNote = String(JSON.stringify(body || null)).substring(0, 120);
+      cache[cacheKey] = out;
+      return out;
+    }
+    conversations = body.conversations;
+  } catch (e) {
+    out.fail = true;
+    out.code = -1;
+    out.err = String(e).substring(0, 100);
+    cache[cacheKey] = out;
+    return out;
+  }
+
+  const seen = {};
+  const MAX_CONVERSATIONS = 10;      // per contact — most recent threads
+  const MAX_MESSAGE_PAGES = 3;       // per conversation (up to 100 each)
+  out.threads = Math.min(conversations.length, MAX_CONVERSATIONS);
+  for (let ci = 0; ci < conversations.length && ci < MAX_CONVERSATIONS; ci++) {
+    const convId = conversations[ci] && (conversations[ci].id || conversations[ci]._id);
+    if (!convId) continue;
+    let lastMessageId = '';
+    for (let page = 0; page < MAX_MESSAGE_PAGES; page++) {
+      if (st.convLeft > 0) {
+        st.convLeft--;
+      } else {
+        st.convSkips++;
+        break;
+      }
+      let resp;
+      try {
+        const params = { limit: 100 };
+        if (lastMessageId) params.lastMessageId = lastMessageId;
+        resp = ghlGet_(m, '/conversations/' + encodeURIComponent(convId) + '/messages',
+          'v3', params);
+        if (resp.getResponseCode() === 422) {           // some builds reject limit=100
+          resp = ghlGet_(m, '/conversations/' + encodeURIComponent(convId) + '/messages',
+            'v3', lastMessageId ? { limit: 20, lastMessageId: lastMessageId } : { limit: 20 });
+        }
+      } catch (eM) {
+        out.fail = true;
+        out.code = -1;
+        out.err = String(eM).substring(0, 100);
+        break;
+      }
+      if (resp.getResponseCode() !== 200) {
+        // v3 rejected — one retry under the legacy version, then give up on
+        // this thread (the failure is reported; other sources still count).
+        let legacy = null;
+        try {
+          legacy = ghlGet_(m, '/conversations/' + encodeURIComponent(convId) + '/messages',
+            '2021-07-28', lastMessageId ? { limit: 20, lastMessageId: lastMessageId } : { limit: 20 });
+        } catch (eL) { /* reported below via resp */ }
+        if (!legacy || legacy.getResponseCode() !== 200) {
+          out.fail = true;
+          out.code = resp.getResponseCode();
+          out.err = String(resp.getContentText() || '').substring(0, 100);
+          break;
+        }
+        resp = legacy;
+      }
+      let body;
+      try { body = JSON.parse(resp.getContentText()); } catch (eJ) { break; }
+      // v3 wraps the list: { messages: { messages: [...], nextPage, lastMessageId } };
+      // older versions return the array directly.
+      const wrapper = body && body.messages;
+      const list = Array.isArray(wrapper) ? wrapper
+        : (wrapper && Array.isArray(wrapper.messages)) ? wrapper.messages
+        : Array.isArray(body) ? body : null;
+      if (!list) {
+        out.shapeNote = out.shapeNote || String(JSON.stringify(body).substring(0, 120));
+        break;
+      }
+      for (let mi = 0; mi < list.length; mi++) {
+        const msg = list[mi];
+        if (!msg) continue;
+        out.messages++;
+        const mType = String(msg.messageType || msg.type || '');
+        const mTypeNum = Number(msg.type);
+        // Call (1) and voicemail (10) messages carry recording URLs as
+        // attachments — they are calls, not quote files.
+        if (/CALL|VOICEMAIL|ACTIVITY/i.test(mType) || mTypeNum === 1 || mTypeNum === 10) continue;
+        const atts = msg.attachments || msg.attachment || [];
+        const attList = Array.isArray(atts) ? atts : [atts];
+        for (let ai = 0; ai < attList.length; ai++) {
+          const a = attList[ai];
+          let url = '';
+          if (typeof a === 'string') url = a;
+          else if (a && typeof a === 'object') url = a.url || a.fileUrl || a.file_url || '';
+          url = String(url || '').trim();
+          if (!url || !/^https?:\/\//i.test(url)) continue;
+          const key = 'url:' + url.split(/[?#]/)[0];
+          if (seen[key]) continue;
+          seen[key] = true;
+          out.count++;
+          if (!out.sample) out.sample = url;
+        }
+      }
+      const more = wrapper && typeof wrapper === 'object' && wrapper.nextPage;
+      const oldest = list.length
+        ? String((list[list.length - 1].id || list[list.length - 1]._id) || '') : '';
+      if (!more || !oldest || oldest === lastMessageId) break;
+      lastMessageId = oldest;
+      Utilities.sleep(120);
+    }
+    if (out.fail && out.code === 403) break;   // scope problem — every thread would fail
+    Utilities.sleep(120);
+  }
+  st.convThreads += out.threads;
+  cache[cacheKey] = out;
+  return out;
+}
+
+/* v2.21: the Docs & Files panel index. The per-contact media query
+   (altType=contact) is REJECTED for location-scoped Private Integration
+   tokens — the 092726 run showed: "Access denied: Your token grants access
+   to location <id> but you're requesting location <contact id>". But the
+   same token CAN read the location's whole media library, and every file
+   object in the documented schema carries its own altType/altId — so the
+   panel files are read from ONE location-wide index (paginated, cached per
+   run) and attributed client-side: a file whose altType is 'contact' and
+   altId is the contact's id belongs to that contact's Docs & Files panel.
+   Failures are cached too — one bad token never becomes N retry storms. */
+function ghlMediaIndex_(m, locationId, ctx) {
+  const st = ghlQuoteStats_(ctx, m);
+  if (Object.prototype.hasOwnProperty.call(ctx, '__mediaIndex')) return ctx.__mediaIndex;
+  const out = { fail: false, code: 0, err: '', shapeNote: '', pages: 0,
+                total: 0, byContact: {}, contactFiles: 0, otherFiles: 0,
+                capped: false, skipped: false };
+  ctx.__mediaIndex = out;            // cache immediately, success or failure
+  if (!m || !m.API_TOKEN || !locationId || m.QUOTE_DOCS_FILES === false) {
+    out.skipped = true;
+    return out;
+  }
+
+  const MEDIA_VERSIONS = ['v3', '2023-02-21'];
+  const LIMIT = 100;                 // files per page
+  const MAX_PAGES = 50;              // 50 x 100 = 5,000 files per library
+  const globalSeen = {};             // a repeated page (fetchAll ignoring
+  const all = [];                    // offset) must not duplicate files
+  let workingVersion = '';
+  for (let page = 0; page < MAX_PAGES; page++) {
+    if (st.mediaLeft <= 0) {
+      out.capped = true;
+      if (page === 0) out.skipped = true;
+      st.mediaSkips++;
+      break;
+    }
+    st.mediaLeft--;
+    let list = null;
+    let failCode = 0;
+    let failText = '';
+    // v2.21: after page 1, the version that answered is tried first.
+    const versions = workingVersion
+      ? [workingVersion].concat(MEDIA_VERSIONS.filter(function (v) { return v !== workingVersion; }))
+      : MEDIA_VERSIONS;
+    for (let vi = 0; vi < versions.length && !list; vi++) {
+      let resp;
+      try {
+        resp = ghlGet_(m, '/medias/files', versions[vi], {
+          altType: 'location', altId: locationId, type: 'file',
+          sortBy: 'updatedAt', sortOrder: 'desc',
+          limit: String(LIMIT), offset: String(page * LIMIT), fetchAll: 'true'
+        });
+      } catch (e) {
+        failCode = -1;
+        failText = String(e);
+        continue;
+      }
+      const code = resp.getResponseCode();
+      if (code !== 200) {
+        failCode = code;
+        failText = ghlErrText_(resp);
+        continue;
+      }
+      let body;
+      try { body = JSON.parse(resp.getContentText()); } catch (eJ) {
+        failCode = -2;
+        failText = 'invalid JSON response';
+        continue;
+      }
+      const arr = body && (Array.isArray(body.files) ? body.files
+        : Array.isArray(body.data) ? body.data : null);
+      if (!arr) {
+        failCode = -3;
+        failText = 'unrecognized response: ' + String(resp.getContentText()).substring(0, 120);
+        out.shapeNote = String(failText);
+        continue;
+      }
+      list = arr;
+      workingVersion = versions[vi];
+    }
+    if (!list) {
+      out.fail = true;
+      out.code = failCode;
+      out.err = String(failText).substring(0, 100);
+      break;
+    }
+    out.pages++;
+    let newOnPage = 0;
+    list.forEach(function (f) {
+      if (!f || typeof f !== 'object') return;
+      const name = String(f.name || f.fileName || f.title || (f.url || '').split('/').pop() || '');
+      const url = String(f.url || f.fileUrl || f.path || '');
+      if (!name && !url) return;
+      const key = 'f:' + (url || name).split(/[?#]/)[0];
+      if (globalSeen[key]) return;
+      globalSeen[key] = true;
+      newOnPage++;
+      all.push(f);
+    });
+    // A short page ends the library; a page that added nothing new means
+    // the server ignored the offset (fetchAll) — stop before duplicating.
+    if (newOnPage === 0 || list.length < LIMIT) break;
+  }
+  if (out.fail) return out;
+
+  out.total = all.length;
+  const byContactSeen = {};
+  all.forEach(function (f) {
+    const at = String(f.altType || f.alt_type || '').toLowerCase();
+    const aid = String(f.altId || f.alt_id || '');
+    const name = String(f.name || f.fileName || f.title || (f.url || '').split('/').pop() || '');
+    const url = String(f.url || f.fileUrl || f.path || '');
+    if (at === 'contact' && aid) {
+      if (!out.byContact[aid]) out.byContact[aid] = [];
+      const key = 'f:' + (url || name).split(/[?#]/)[0];
+      const seenKey = aid + '|' + key;
+      if (byContactSeen[seenKey]) return;
+      byContactSeen[seenKey] = true;
+      out.byContact[aid].push({ name: name, url: url });
+      out.contactFiles++;
+    } else {
+      out.otherFiles++;
+    }
+  });
+  st.mediaPages = out.pages;
+  st.mediaIndexed = out.total;
+  st.mediaContactFiles = out.contactFiles;
+  if (out.capped) st.mediaCapped = 1;
+  return out;
+}
+
+/* The contact's Docs & Files panel — the tabs All / Internal / Sent /
+   Received on the right side of a contact in the CRM. Internal = files the
+   team uploaded straight to the contact; Sent/Received = conversation
+   attachments (counted by the conversation scan too, but this panel is the
+   one place they are all visible together). v2.21: served from the
+   location-wide media index — no per-contact API call at all. A file counts
+   as a quote document when its NAME mentions a configured carrier or
+   "quote". Returns { count, total, names, fail, code, err, skipped,
+   shapeNote }. */
+function ghlContactDocsFiles_(m, locationId, contactId, ctx) {
+  const cache = ctx || {};
+  const cacheKey = 'docs:' + contactId;
+  if (Object.prototype.hasOwnProperty.call(cache, cacheKey)) return cache[cacheKey];
+  const st = ghlQuoteStats_(cache, m);
+  const out = { count: 0, total: 0, names: [], fail: false, code: 0,
+                err: '', skipped: false, shapeNote: '' };
+  cache[cacheKey] = out;
+  if (!m || !m.API_TOKEN || !locationId || !contactId ||
+      m.QUOTE_DOCS_FILES === false) {
+    return out;
+  }
+  const idx = ghlMediaIndex_(m, locationId, cache);
+  if (idx.skipped && idx.pages === 0) {
+    out.skipped = true;
+    return out;
+  }
+  if (idx.fail) {
+    out.fail = true;
+    out.code = idx.code;
+    out.err = idx.err;
+    out.shapeNote = idx.shapeNote;
+    return out;
+  }
+  const files = idx.byContact[String(contactId)] || [];
+  const carrierRe = ghlCarrierRegex_(m);
+  files.forEach(function (f) {
+    out.total++;
+    // A quote file is NAMED after a carrier (or mentions "quote") — the
+    // user's files are "Progressive", "Geico", "Canal", "Cover Whale", ...
+    if (carrierRe.test(f.name) || /quote/i.test(f.name)) {
+      out.count++;
+      if (out.names.length < 5) out.names.push(f.name.substring(0, 60));
+    }
+  });
+  st.mediaContacts++;
+  return out;
+}
+
 // GET a Momentum/GoHighLevel endpoint. Version 'v3' for opportunities/
 // pipelines, '2021-07-28' for older endpoints (users, contacts).
+
 function ghlGet_(m, path, version, params) {
   let url = m.API_BASE + path;
   const keys = Object.keys(params || {});
@@ -2133,6 +2937,42 @@ function ghlGetUsers_(m, ids, locationId) {
 }
 
 // "Follow Up" == "follow-up" == "FollowUp" for pipeline/stage matching
+/* Stage-name resolution with forgiveness. Exact match (case/punctuation-
+   insensitive via ghlNorm_) first; then a UNIQUE prefix match — the CRM
+   renamed the "Dead" stage to "Dead or Lost" while the stored mapping kept
+   the old name, and trailing spaces sneak into stage names ("Follow up ").
+   Returns { id, fuzzy, actual, ambiguous } — fuzzy=true means a prefix
+   match was used, ambiguous lists the candidates when several matched. */
+function ghlResolveStageName_(stages, name) {
+  const out = { id: '', fuzzy: false, actual: '', ambiguous: '' };
+  if (!name) return out;
+  const want = ghlNorm_(name);
+  if (!want) return out;
+  const list = Array.isArray(stages) ? stages : [];
+  for (let i = 0; i < list.length; i++) {
+    if (list[i] && list[i].id && ghlNorm_(list[i].name) === want) {
+      out.id = list[i].id;
+      return out;
+    }
+  }
+  const hits = [];
+  for (let i = 0; i < list.length; i++) {
+    const st = list[i];
+    if (!st || !st.id) continue;
+    const have = ghlNorm_(st.name);
+    if (!have) continue;
+    if (have.indexOf(want) === 0 || want.indexOf(have) === 0) hits.push(st);
+  }
+  if (hits.length === 1) {
+    out.id = hits[0].id;
+    out.fuzzy = true;
+    out.actual = hits[0].name;
+  } else if (hits.length > 1) {
+    out.ambiguous = hits.map(function (st) { return st.name; }).join(', ');
+  }
+  return out;
+}
+
 function ghlNorm_(s) {
   return String(s || '').toLowerCase().replace(/[^a-z0-9]/g, '');
 }
@@ -2210,8 +3050,11 @@ function ghlCountCarrierQuotes_(o, carriers) {
  *   { attachments: [{ url, fileName: ... }] }
  *   contact.customFields[...]       // contact-level document field
  *   Documents & Contracts record linked to the lead's contact/opportunity
+ *   files in the contact's Docs & Files panel (Internal/Sent/Received) —
+ *   served from one location-wide media index, attributed via altType/altId
+ *   attachments on the contact's conversation messages (emailed/texted)
  *
- * Lookup order (v2.15 — cheapest and most reliable first):
+ * Lookup order (v2.20 — cheapest and most reliable first):
  *   1. files on the opportunity itself (already in the search payload)
  *   2. the contact record — file-upload custom fields, unioned with the
  *      opportunity's files. Fetched once per contact per RUN (shared
@@ -2220,21 +3063,27 @@ function ghlCountCarrierQuotes_(o, carriers) {
  *      is counted and reported (the lead may undercount, visibly).
  *   3. quote documents linked to the lead's contact/opportunity in the
  *      location-wide Documents & Contracts index (in memory, no API call)
+ *   3.5 the contact's Docs & Files panel — carrier-named files in the
+ *      All/Internal/Sent/Received tabs, read from the location-wide media
+ *      index (one paginated read per run, zero per-contact calls)
+ *   3.7 conversation attachments — quotes emailed or texted to the lead
+ *      live on the conversation's messages, not on the contact record.
+ *      Scanned only when no files and no linked document were found, with
+ *      its own budget and the same non-fatal, reported failure handling.
  *   4. legacy carrier-name mentions (opt-in only).
  * The returned file keys de-duplicate the outer file object and its nested
  * meta.url (otherwise every upload would be counted twice).
  */
 function ghlQuoteDocumentsForOpportunity_(o, carriers, m, locationId, contactCache, quoteDocIndex) {
   const ctx = contactCache || {};
-  if (!ctx.__stats) {
-    const budget = Number((m && m.MAX_QUOTE_CONTACT_LOOKUPS) || 300);
-    ctx.__stats = { left: budget, max: budget, fails: 0, skips: 0 };
-  }
+  const stats = ghlQuoteStats_(ctx, m);
 
   // 1. files on the opportunity itself (free — already fetched)
   const opportunityFiles = ghlQuoteFileKeys_(o);
 
-  // 2. the contact record (cached per run; budgeted; failures are non-fatal).
+  // 2. the contact record (cached per run; budgeted; failures are non-fatal
+  //    but every failure's HTTP status is recorded so the morning email can
+  //    say WHY contacts could not be read — 403 = token scope, 404 = deleted).
   //    The union of opportunity + contact files is the quote count — an early
   //    return on opportunity files alone would undercount the quotes.
   let contact = null;
@@ -2243,19 +3092,17 @@ function ghlQuoteDocumentsForOpportunity_(o, carriers, m, locationId, contactCac
   if (contactId && m && m.API_TOKEN) {
     if (Object.prototype.hasOwnProperty.call(ctx, contactId)) {
       contact = ctx[contactId];
-    } else if (ctx.__stats.left > 0) {
-      ctx.__stats.left--;
+    } else if (stats.left > 0) {
+      stats.left--;
       contactRead = true;
-      try {
-        const resp = ghlGet_(m, '/contacts/' + encodeURIComponent(contactId), '2021-07-28', {});
-        if (resp.getResponseCode() === 200) {
-          const body = JSON.parse(resp.getContentText());
-          contact = body.contact || body;
-        } else {
-          ctx.__stats.fails++;           // counted + reported, never thrown
-        }
-      } catch (e) {
-        ctx.__stats.fails++;
+      const r = ghlFetchContact_(m, contactId);
+      if (r.contact) {
+        contact = r.contact;
+      } else {
+        stats.fails++;
+        const ck = 'x' + r.code;
+        stats.failCodes[ck] = (stats.failCodes[ck] || 0) + 1;
+        if (!stats.failSample && r.err) stats.failSample = r.err;
       }
       ctx[contactId] = contact;
       Utilities.sleep(120);              // light pacing against rate limits
@@ -2279,6 +3126,49 @@ function ghlQuoteDocumentsForOpportunity_(o, carriers, m, locationId, contactCac
     const linkedDocuments = ghlCountLinkedQuoteDocuments_(o, contact, quoteDocIndex);
     if (linkedDocuments > 0) {
       return { documents: linkedDocuments, carrierQuotes: 0, contactRead: contactRead };
+    }
+  }
+
+  // 3.6 the contact's Docs & Files panel (v2.20/v2.21) — Internal uploads
+  //     and sent/received files. This is where the CRM's quote PDFs actually
+  //     live when Documents & Contracts is empty. Served from the shared
+  //     location-wide media index (built once per run), carrier-name
+  //     matched, cached per contact per run.
+  if (contactId && m && m.API_TOKEN && locationId) {
+    const docsKey = 'docs:' + contactId;
+    const docsCached = Object.prototype.hasOwnProperty.call(ctx, docsKey);
+    const docs = ghlContactDocsFiles_(m, locationId, contactId, ctx);
+    if (!docsCached && docs.fail) {
+      stats.mediaFails++;
+      const dk = 'x' + docs.code;
+      stats.mediaFailCodes[dk] = (stats.mediaFailCodes[dk] || 0) + 1;
+      if (!stats.mediaFailSample && docs.err) stats.mediaFailSample = docs.err;
+    }
+    if (!docsCached && docs.shapeNote && !stats.mediaShapeNote) stats.mediaShapeNote = docs.shapeNote;
+    if (docs.count > 0) {
+      return { documents: docs.count, carrierQuotes: 0, contactRead: contactRead };
+    }
+  }
+
+  // 3.5 conversation attachments (v2.15.2) — quotes that were emailed or
+  //     texted to the lead are attachments on conversation messages, not
+  //     files on the contact. Only reached when nothing else was found, so
+  //     the extra API calls are spent on leads that still need them.
+  if (contactId && m && m.API_TOKEN && locationId) {
+    const convKey = 'conv:' + contactId;
+    const wasCached = Object.prototype.hasOwnProperty.call(ctx, convKey);
+    const conv = ghlConversationAttachments_(m, locationId, contactId, ctx);
+    // Count a failure only the FIRST time this contact is scanned — the
+    // bonus pass reuses the cached result and reports its own deltas.
+    if (!wasCached && conv.fail) {
+      stats.convFails++;
+      const ck = 'x' + conv.code;
+      stats.convFailCodes[ck] = (stats.convFailCodes[ck] || 0) + 1;
+      if (!stats.convFailSample && conv.err) stats.convFailSample = conv.err;
+    }
+    if (!wasCached && conv.shapeNote && !stats.convShapeNote) stats.convShapeNote = conv.shapeNote;
+    if (conv.count > 0) {
+      return { documents: conv.count, carrierQuotes: 0, contactRead: contactRead };
     }
   }
 
@@ -2314,12 +3204,18 @@ function ghlQuoteFileKeys_(obj) {
   const addFile = function (v, hint) {
     if (v === null || v === undefined) return;
     if (typeof v === 'string') {
-      const s = v.trim();
-      // A URL stored directly in a file-upload custom field. Do not count
-      // ordinary text such as a carrier name as a document.
-      if (!/^https?:\/\//i.test(s) && !/\.(pdf|docx?|xlsx?|csv|jpe?g|png|gif|zip|txt)(?:[?#]|$)/i.test(s)) return;
-      const key = 'url:' + s.split(/[?#]/)[0];
-      keys[key] = true;
+      // GHL file-upload custom fields store several uploads as ONE comma-
+      // separated string of URLs ("url1,url2") — v2.15.2 counts each URL as
+      // its own file instead of the whole string as one.
+      const pieces = v.split(',').map(function (p) { return p.trim(); })
+        .filter(function (p) { return p.length > 0; });
+      pieces.forEach(function (s) {
+        // A URL (or file name) stored directly in a file-upload custom
+        // field. Do not count ordinary text such as a carrier name.
+        if (!/^https?:\/\//i.test(s) && !/\.(pdf|docx?|xlsx?|csv|jpe?g|png|gif|zip|txt)(?:[?#]|$)/i.test(s)) return;
+        const key = 'url:' + s.split(/[?#]/)[0];
+        keys[key] = true;
+      });
       return;
     }
     if (typeof v !== 'object' || v.deleted === true) return;
@@ -2427,35 +3323,88 @@ function ghlGetQuoteDocumentIndex_(m, locationId, summary) {
 
   const DOC_LIMIT = 20;                        // API cap: 422 on limit > 21
   const maxPages = Number(m.DOC_INDEX_MAX_PAGES || 100);
+  // v2.20: shared, config-driven carrier matcher (QUOTE_CARRIERS).
+  const carrierRe = ghlCarrierRegex_(m);
+  let scanned = 0;                             // every document seen (pre-filter)
+  const samples = [];                          // first few names, for diagnostics
+  // v2.16: white-label builds differ on which API version serves this
+  // endpoint, and some wrap the array under a different key. Try v3 first,
+  // fall back to 2021-07-28 on non-200 OR an unrecognized body, and make the
+  // version sticky once one works. A real read failure is reported as a
+  // problem — it must never masquerade as "no documents exist".
+  const DOC_VERSIONS = ['v3', '2021-07-28'];
+  let docVersion = null;
+  const docArray_ = function (b) {
+    if (!b || typeof b !== 'object') return null;
+    const keys = ['documents', 'proposals', 'data', 'docs'];
+    for (let i = 0; i < keys.length; i++) {
+      if (Array.isArray(b[keys[i]])) return b[keys[i]];
+    }
+    return null;
+  };
   for (let page = 0; page < maxPages; page++) {
-    let resp;
-    try {
-      resp = ghlGet_(m, '/proposals/document', 'v3', {
-        locationId: locationId, limit: DOC_LIMIT, skip: page * DOC_LIMIT
-      });
-    } catch (e) {
-      index.failed = true;
-      if (summary) summary.problems.push('Momentum quote Documents API failed: ' + String(e));
+    let body = null;
+    let docs = null;
+    let failCode = 0;
+    let failText = '';
+    const versions = docVersion ? [docVersion] : DOC_VERSIONS;
+    for (let vi = 0; vi < versions.length; vi++) {
+      let resp;
+      try {
+        resp = ghlGet_(m, '/proposals/document', versions[vi], {
+          locationId: locationId, limit: DOC_LIMIT, skip: page * DOC_LIMIT
+        });
+      } catch (e) {
+        failCode = -1;
+        failText = String(e);
+        continue;
+      }
+      const code = resp.getResponseCode();
+      if (code !== 200) {
+        failCode = code;
+        failText = ghlErrText_(resp);
+        continue;
+      }
+      try {
+        body = JSON.parse(resp.getContentText());
+      } catch (eJ) {
+        failCode = -2;
+        failText = 'invalid JSON response';
+        continue;
+      }
+      docs = docArray_(body);
+      if (!docs) {
+        failCode = -3;
+        failText = 'unrecognized response: ' +
+          String(resp.getContentText()).substring(0, 120);
+        continue;
+      }
+      docVersion = versions[vi];               // sticky for the next pages
       break;
     }
-    if (resp.getResponseCode() !== 200) {
+    if (!docs) {
       index.failed = true;
-      if (summary) summary.problems.push('Momentum quote Documents API failed — HTTP ' +
-        resp.getResponseCode() + ' — ' + ghlErrText_(resp));
+      if (summary) {
+        summary.problems.push('Momentum quote Documents API could not be read — ' +
+          (failCode > 0 ? 'HTTP ' + failCode + ' — ' : '') +
+          String(failText).substring(0, 150));
+      }
       break;
     }
-    let body;
-    try { body = JSON.parse(resp.getContentText()); } catch (eJ) { index.failed = true; break; }
-    if (!Array.isArray(body.documents)) { index.failed = true; break; }
-    const docs = body.documents;
     docs.forEach(function (doc) {
+      scanned++;
+      if (samples.length < 8) {
+        samples.push(String(doc.name || doc.title || '(unnamed)') + ' [' +
+          String(doc.type || '?') + '/' + String(doc.status || '?') + ']');
+      }
       if (!doc || doc.deleted === true) return;
       const docText = [doc.name, doc.title, doc.subject, doc.type, doc.templateName]
         .filter(Boolean).join(' ');
       // Proposals are the CRM's quote-document type. Names also catch PDF/
-      // quote records stored as a generic document.
+      // quote records stored as a generic document, and anything named
+      // after one of the configured carriers.
       const isQuote = String(doc.type || '').toLowerCase() === 'proposal' ||
-        /quote|insurance|carrier|progressive|geico|canal|cover\s*(badger|whale)|dynamic/i.test(docText);
+        /quote|insurance|carrier/i.test(docText) || carrierRe.test(docText);
       if (!isQuote) return;
       const docKey = String(doc._id || doc.documentId || doc.id || '');
       if (docKey && !seen[docKey]) { seen[docKey] = true; index.total++; }
@@ -2494,8 +3443,26 @@ function ghlGetQuoteDocumentIndex_(m, locationId, summary) {
     Utilities.sleep(200);
   }
   runCache.docIndex[locationId] = index;
-  if (summary && index.total) {
-    summary.lines.push('Momentum Documents API: indexed ' + index.total + ' quote/proposal document(s).');
+  index.scanned = scanned;
+  index.samples = samples;
+  if (summary) {
+    if (index.total) {
+      summary.lines.push('Momentum Documents API: indexed ' + index.total +
+        ' quote/proposal document(s) out of ' + scanned + ' scanned.');
+    } else if (scanned) {
+      // 0 quote-named documents among N — show what IS there so the naming
+      // can be recognized and the filter widened if these are the quotes.
+      summary.lines.push('Momentum Documents API: scanned ' + scanned +
+        ' document(s) — none looked like quotes. Samples: ' +
+        samples.join(' | ').substring(0, 400));
+    } else if (!index.failed) {
+      // A 200 with a valid empty list — genuinely no documents. (A FAILED
+      // read is reported above as a problem and says so here.)
+      summary.lines.push('Momentum Documents API: the CRM has no Documents & Contracts records at all.');
+    } else {
+      summary.lines.push('Momentum Documents API: could not be read — see the error above. ' +
+        'Quote documents linked to leads could not be counted.');
+    }
   }
   if (summary && index.truncated) {
     summary.problems.push('Momentum quote Documents index stopped at ' + (maxPages * DOC_LIMIT) +
@@ -2540,6 +3507,37 @@ function ghlCountLinkedQuoteDocuments_(o, contact, index) {
 
 // Was this opportunity won/changed in the current month? (uses the first
 // date field the CRM provides: won -> stage-change -> updated -> created)
+/* "Worked during the window": true when ANY of the opportunity's date
+   fields (won, status/stage change, updated, created) falls inside it.
+   The CRM's own stage reports include leads created in earlier months
+   that were worked in the period, and exclude stale ones — this reproduces
+   that population. ghlOppInMonth_ (first date found) does not: a lead
+   created Aug 18 and still being worked in September has a pre-Sep
+   createdAt and was wrongly excluded. */
+/* The stage names a column maps to: the v2.19 `stages` list when present,
+   otherwise the single `stage`. '' = whole pipeline (no stage filter). */
+function ghlMappingStages_(cfg) {
+  if (cfg && cfg.stages && cfg.stages.length) return cfg.stages;
+  return [(cfg && cfg.stage) || ''];
+}
+
+function ghlOppActiveInMonth_(o, fromIso, toIso) {
+  const fields = ['wonAt', 'won_at', 'lastStatusChangeAt', 'last_status_change_at',
+    'lastStageChangeAt', 'last_stage_change_at', 'updatedAt', 'updated_at', 'createdAt', 'created_at'];
+  const fromMs = new Date(fromIso).getTime();
+  const toMs = toIso ? new Date(toIso).getTime() : null;
+  if (isNaN(fromMs)) return false;
+  for (let i = 0; i < fields.length; i++) {
+    const v = o[fields[i]];
+    if (v === undefined || v === null || v === '') continue;
+    const n = /^\d+$/.test(String(v)) ? Number(v) : null;
+    const ms = n !== null ? (n > 2000000000 ? n : n * 1000) : new Date(v).getTime();
+    if (isNaN(ms)) continue;
+    if (ms >= fromMs && (!toMs || ms <= toMs)) return true;
+  }
+  return false;
+}
+
 function ghlOppInMonth_(o, monthStartIso, toIso) {
   const fields = ['wonAt', 'won_at', 'lastStatusChangeAt', 'last_status_change_at',
     'lastStageChangeAt', 'last_stage_change_at', 'updatedAt', 'updated_at', 'createdAt', 'created_at'];
@@ -2956,8 +3954,9 @@ function collectContestData_(now, summary) {
     const polCfg = map['Policies Bound'] || {};
     if (need.doubleIncentive) {
       try {
-        const deals = ghlClosedDealsInWindow_(polCfg.pipeline || 'Insurance Quote Needed',
-          polCfg.stage || 'Closed sale', range.fromIso);
+        const res = ghlClosedDealsInWindow_(polCfg.pipeline || 'Insurance Quote Needed',
+          polCfg.stage || 'Closed sale', range.fromIso, '!lost');
+        const deals = res.deals;
         const statesFound = {}; let noState = 0;
         deals.forEach(function (d) {
           if (d.state) statesFound[d.state] = true; else noState++;
@@ -2968,14 +3967,15 @@ function collectContestData_(now, summary) {
         summary.lines.push('Bonus double incentive: ' + deals.length +
           ' bound insurance deal(s) in the contest window; states seen: ' +
           (Object.keys(statesFound).join(', ') || 'none') +
-          (noState ? '; ' + noState + ' without a readable state' : '') + '.');
+          (noState ? '; ' + noState + ' without a readable state' +
+            (res.contactFail ? ' (contact lookup failed: ' + res.contactFail + ')' : '') : '') + '.');
       } catch (e) { summary.problems.push('Bonus (Double Incentive): ' + e); }
     }
     if (need.factoringWon) {
       try {
         const tsCfg = map['Term Sheets'] || {};
         const fac = ghlClosedDealsInWindow_(tsCfg.pipeline || 'Factoring Prospect',
-          'Closed sale', range.fromIso);
+          'Closed sale', range.fromIso).deals;
         fac.forEach(function (d) {
           if (d.agent) data.__factoringWon[d.agent] = (data.__factoringWon[d.agent] || 0) + 1;
         });
@@ -2999,7 +3999,13 @@ function collectContestData_(now, summary) {
 /* Lists one pipeline's WON deals whose stage is stageName and whose latest
    change is on/after fromIso. Each item: { agent, name, state } — the state
    comes from the deal's embedded contact (address / custom fields). */
-function ghlClosedDealsInWindow_(pipelineName, stageName, fromIso) {
+/* Closed-sale deals in the contest window, for the bonus sheet.
+   statusMode 'won' (default) counts only status=won deals — used for the
+   Factoring Won bonus. statusMode '!lost' (v2.17) counts every deal at the
+   stage whose status is not 'lost' — used for the Double Incentive, because
+   closed insurance deals are often left status 'open' after the agent moves
+   them to Closed sale. Returns { deals, contactFail }. */
+function ghlClosedDealsInWindow_(pipelineName, stageName, fromIso, statusMode) {
   const CONFIG = getCfg_();
   const m = CONFIG.MOMENTUM;
   if (!m.API_TOKEN) throw 'Momentum API token missing';
@@ -3014,9 +4020,11 @@ function ghlClosedDealsInWindow_(pipelineName, stageName, fromIso) {
   if (!stageId) throw 'stage "' + stageName + '" not found in ' + pipelineName;
   // v2.15: stage + status are filtered server-side (the old call downloaded
   // the whole pipeline and stopped at 10 pages — won deals beyond the 1000th
-  // record were silently missed).
+  // record were silently missed). v2.17: '!lost' mode fetches the whole
+  // stage (the API takes one concrete status) and filters client-side.
+  const wantAllButLost = String(statusMode || 'won') === '!lost';
   const fetched = ghlFetchOpportunitiesAll_(m, locationId, pipe,
-    { stageId: stageId, status: 'won', maxPages: m.STAGE_FETCH_MAX_PAGES });
+    { stageId: stageId, status: wantAllButLost ? '' : 'won', maxPages: m.STAGE_FETCH_MAX_PAGES });
   if (!fetched.complete) {
     throw 'won-deal fetch incomplete (' + (fetched.note || 'pagination limit') + ')';
   }
@@ -3035,27 +4043,26 @@ function ghlClosedDealsInWindow_(pipelineName, stageName, fromIso) {
     return agent;
   };
   const contactCache = ghlRunCache_().contacts;
+  const contactFails = {};                       // HTTP code -> count
   const contactFor_ = function (o) {
     const contactId = o && (o.contactId || o.contact_id || o.contactID);
     if (!contactId) return null;
     if (Object.prototype.hasOwnProperty.call(contactCache, contactId)) {
       return contactCache[contactId];
     }
-    try {
-      const resp = ghlGet_(m, '/contacts/' + encodeURIComponent(contactId), '2021-07-28', {});
-      if (resp.getResponseCode() === 200) {
-        const body = JSON.parse(resp.getContentText());
-        contactCache[contactId] = body.contact || body;
-      } else {
-        contactCache[contactId] = null;
-      }
-    } catch (e) { contactCache[contactId] = null; }
+    const r = ghlFetchContact_(m, contactId);    // 2021-07-28 then v3
+    if (!r.contact) {
+      const ck = 'HTTP ' + r.code;
+      contactFails[ck] = (contactFails[ck] || 0) + 1;
+    }
+    contactCache[contactId] = r.contact;
     Utilities.sleep(120);
-    return contactCache[contactId] || null;
+    return r.contact;
   };
   const out = [];
   opps.forEach(function (o) {
-    if (String(o.status || '').toLowerCase() !== 'won') return;
+    const st = String(o.status || '').toLowerCase();
+    if (wantAllButLost ? st === 'lost' : st !== 'won') return;
     if (!ghlOppInMonth_(o, fromIso)) return;
     out.push({
       agent: agentFromUid_(o.assignedTo || o.assigned_to || '') || '',
@@ -3065,7 +4072,10 @@ function ghlClosedDealsInWindow_(pipelineName, stageName, fromIso) {
       state: ghlDealState_(o, contactFor_(o))
     });
   });
-  return out;
+  const failStr = Object.keys(contactFails).map(function (k) {
+    return k + ' x' + contactFails[k];
+  }).join(', ');
+  return { deals: out, contactFail: failStr };
 }
 
 /* Best-effort US state (2 letters) from a GHL opportunity + its contact
@@ -3636,44 +4646,49 @@ function listMomentumStages() {
 
   // ---- RAW deals from each mapped stage (quote data + owner IDs) ----
   const seenIds = {};
-  let firstContactId = '', quoteContactId = '';
+  let firstContactId = '', quoteContactId = '', quoteOpps = null;
   const map = m.PIPELINE_MAP || {};
   Object.keys(map).forEach(function (col) {
     const cfg = map[col];
-    if (!cfg || !cfg.pipeline || !cfg.stage) return;
+    if (!cfg || !cfg.pipeline) return;
+    const stageList = ghlMappingStages_(cfg).filter(Boolean);
+    if (!stageList.length) return;
     const p = pipeByKey[ghlNorm_(cfg.pipeline)];
     if (!p) { Logger.log('MAP "' + col + '": pipeline "' + cfg.pipeline + '" NOT FOUND'); return; }
-    let stage = null;
-    (p.stages || []).forEach(function (s) { if (ghlNorm_(s.name) === ghlNorm_(cfg.stage)) stage = s; });
-    if (!stage) { Logger.log('MAP "' + col + '": stage "' + cfg.stage + '" NOT FOUND in ' + p.name); return; }
-    try {
-      const rResp = ghlGet_(m, '/opportunities/search', 'v3',
-        { locationId: locationId, pipelineId: p.id, pipelineStageId: stage.id,
-          status: cfg.status || 'all', limit: 100 });
-      if (rResp.getResponseCode() !== 200) {
-        Logger.log('MAP "' + col + '": search HTTP ' + rResp.getResponseCode() + ' — ' + ghlErrText_(rResp));
-        return;
-      }
-      const opps = JSON.parse(rResp.getContentText()).opportunities || [];
-      Logger.log('MAP "' + col + '" = ' + p.name + ' / "' + String(stage.name).trim() + '" / status ' +
-        (cfg.status || 'any') + ': ' + opps.length + ' deal(s)');
-      const byOwner = {};
-      opps.forEach(function (o) {
-        const uid = o.assignedTo || '(none)';
-        byOwner[uid] = (byOwner[uid] || 0) + 1;
-        if (o.assignedTo) seenIds[o.assignedTo] = true;
-        if (!firstContactId && o.contactId) firstContactId = o.contactId;
-        if (col === 'Lead/Ins Quotes' && !quoteContactId && o.contactId) quoteContactId = o.contactId;
-      });
-      Object.keys(byOwner).forEach(function (uid) {
-        Logger.log('   owner ' + uid + ': ' + byOwner[uid] + ' deal(s)');
-      });
-      opps.slice(0, 3).forEach(function (o, i) {
-        Logger.log('   --- ' + col + ' sample ' + (i + 1) + ' RAW ---');
-        Logger.log(JSON.stringify(o, null, 2).substring(0, 2500));
-      });
-    } catch (e) { Logger.log('MAP "' + col + '" sample failed: ' + e); }
-    Utilities.sleep(300);
+    stageList.forEach(function (stageName) {
+      let stage = null;
+      (p.stages || []).forEach(function (s) { if (ghlNorm_(s.name) === ghlNorm_(stageName)) stage = s; });
+      if (!stage) { Logger.log('MAP "' + col + '": stage "' + stageName + '" NOT FOUND in ' + p.name); return; }
+      try {
+        const rResp = ghlGet_(m, '/opportunities/search', 'v3',
+          { locationId: locationId, pipelineId: p.id, pipelineStageId: stage.id,
+            status: cfg.status || 'all', limit: 100 });
+        if (rResp.getResponseCode() !== 200) {
+          Logger.log('MAP "' + col + '" (' + stageName + '): search HTTP ' + rResp.getResponseCode() + ' — ' + ghlErrText_(rResp));
+          return;
+        }
+        const opps = JSON.parse(rResp.getContentText()).opportunities || [];
+        if (col === 'Lead/Ins Quotes') quoteOpps = opps;
+        Logger.log('MAP "' + col + '" = ' + p.name + ' / "' + String(stage.name).trim() + '" / status ' +
+          (cfg.status || 'any') + ': ' + opps.length + ' deal(s)');
+        const byOwner = {};
+        opps.forEach(function (o) {
+          const uid = o.assignedTo || '(none)';
+          byOwner[uid] = (byOwner[uid] || 0) + 1;
+          if (o.assignedTo) seenIds[o.assignedTo] = true;
+          if (!firstContactId && o.contactId) firstContactId = o.contactId;
+          if (col === 'Lead/Ins Quotes' && !quoteContactId && o.contactId) quoteContactId = o.contactId;
+        });
+        Object.keys(byOwner).forEach(function (uid) {
+          Logger.log('   owner ' + uid + ': ' + byOwner[uid] + ' deal(s)');
+        });
+        opps.slice(0, 3).forEach(function (o, i) {
+          Logger.log('   --- ' + col + ' sample ' + (i + 1) + ' RAW ---');
+          Logger.log(JSON.stringify(o, null, 2).substring(0, 2500));
+        });
+      } catch (e) { Logger.log('MAP "' + col + '" (' + stageName + ') sample failed: ' + e); }
+      Utilities.sleep(300);
+    });
   });
 
   // ---- team users (retry + per-user fallback) ----
@@ -3690,15 +4705,205 @@ function listMomentumStages() {
   // ---- one full contact (quotes may live in contact custom fields) ----
   const contactProbe = quoteContactId || firstContactId;
   if (contactProbe) {
-    try {
-      const cResp = ghlGet_(m, '/contacts/' + contactProbe, '2021-07-28', {});
-      Logger.log('contact detail (' + contactProbe + '): HTTP ' + cResp.getResponseCode());
-      if (cResp.getResponseCode() === 200) {
-        Logger.log(JSON.stringify(JSON.parse(cResp.getContentText()), null, 2).substring(0, 2500));
-      } else {
-        Logger.log('   ' + ghlErrText_(cResp));
+    const r = ghlFetchContact_(m, contactProbe);   // 2021-07-28, then v3
+    Logger.log('contact detail (' + contactProbe + '): HTTP ' + r.code +
+      (r.err ? ' — ' + r.err : '') +
+      (r.code === 403 || r.code === 401
+        ? '  <-- THE TOKEN CANNOT READ CONTACTS: Momentum -> Settings -> Private Integrations -> edit the QP integration -> select the Contacts / View scope -> Update. If this persists, Rotate the token (or create a new integration with ALL scopes) and paste the new token into Dashboard -> Settings -> Momentum.'
+        : ''));
+    if (r.contact) {
+      Logger.log(JSON.stringify(r.contact, null, 2).substring(0, 2500));
+    }
+  }
+
+  // ---- v2.15.2: every Lead/Ins Quotes lead, fully dissected — where do
+  //      its quotes live? Opportunity fields, every contact custom field,
+  //      and the conversation scan, one block per lead. This is the output
+  //      that pins the exact field when counts and the CRM disagree. ----
+  if (quoteOpps && quoteOpps.length) {
+    const ctx = ghlRunCache_().contacts;
+    Logger.log('=== LEAD/INS QUOTES LEADS: ' + quoteOpps.length +
+      ' lead(s) — opportunity fields, contact fields, conversations ===');
+    quoteOpps.slice(0, 15).forEach(function (o, i) {
+      Logger.log('LEAD ' + (i + 1) + ': ' + (o.name || '(unnamed)') +
+        ' | contact ' + (o.contactId || '(none)') +
+        ' | value ' + (o.monetaryValue || 0) +
+        ' | opp custom fields: ' +
+        JSON.stringify(o.fields || o.customFields || o.custom_fields || []).substring(0, 300));
+      const cid = o.contactId || o.contact_id || '';
+      if (!cid) { Logger.log('   (no contact linked — quotes cannot attach to this lead)'); return; }
+      const r = ghlFetchContact_(m, cid);
+      if (!r.contact) {
+        Logger.log('   contact read FAILED: HTTP ' + r.code + (r.err ? ' — ' + r.err.substring(0, 90) : ''));
+        return;
       }
-    } catch (e) { Logger.log('contact detail error: ' + e); }
+      const ct = r.contact;
+      Logger.log('   contact: ' + (ct.name || '(no name)') + ' | ' + (ct.email || 'no email') +
+        ' | ' + (ct.phone || 'no phone'));
+      const cfs = ct.customFields || ct.custom_fields || [];
+      if (!cfs.length) {
+        Logger.log('   contact custom fields: NONE (no file-upload fields are set)');
+      } else {
+        cfs.forEach(function (f) {
+          const key = f.key || f.name || f.id || '(field)';
+          const val = f.field_value !== undefined ? f.field_value : f.value;
+          Logger.log('   cf ' + key + ' = ' + JSON.stringify(val).substring(0, 160));
+        });
+      }
+      // v2.20: the contact's Docs & Files panel — where quote PDFs live
+      //      when Documents & Contracts is empty.
+      const panel = ghlContactDocsFiles_(m, locationId, cid, ctx);
+      if (panel.skipped) {
+        Logger.log('   Docs & Files: SKIPPED (media lookup budget reached)');
+      } else if (panel.fail) {
+        Logger.log('   Docs & Files: read FAILED — code ' + panel.code +
+          (panel.err ? ' — ' + String(panel.err).substring(0, 90) : '') +
+          ((panel.code === 403 || panel.code === 401)
+            ? '  <-- THE TOKEN CANNOT READ THE MEDIA STORAGE: edit the QP Private Integration -> tick Media Storage / View (medias.readonly) -> Update. If this persists, Rotate the token (or create a new integration with ALL scopes) and paste the new token into Dashboard -> Settings -> Momentum.'
+            : ''));
+      } else {
+        Logger.log('   Docs & Files: ' + panel.total + ' file(s) in the panel, ' +
+          panel.count + ' carrier/quote-named' +
+          (panel.names.length ? ' — e.g. ' + panel.names.join(' | ').substring(0, 150) : '') +
+          (panel.total === 0
+            ? ' (empty panel — if the CRM UI shows files here, tell your assistant)'
+            : ''));
+      }
+      const conv = ghlConversationAttachments_(m, locationId, cid, ctx);
+      if (conv.skipped) {
+        Logger.log('   conversations: SKIPPED (conversation lookup budget reached)');
+      } else if (conv.fail) {
+        Logger.log('   conversations: read FAILED — HTTP ' + conv.code +
+          (conv.err ? ' — ' + String(conv.err).substring(0, 90) : '') +
+          ((conv.code === 403 || conv.code === 401)
+            ? '  <-- THE TOKEN CANNOT READ CONVERSATIONS: edit the QP Private Integration -> tick Conversations / View AND Conversation Messages / View -> Update. If this persists, Rotate the token (or create a new integration with ALL scopes) and paste the new token into Dashboard -> Settings -> Momentum.'
+            : ''));
+      } else {
+        Logger.log('   conversations: ' + conv.threads + ' thread(s), ' + conv.messages +
+          ' message(s) scanned, ' + conv.count + ' email/SMS attachment(s)' +
+          (conv.sample ? ' — e.g. ' + conv.sample.substring(0, 100) : '') +
+          (conv.shapeNote ? ' [unrecognized response: ' + conv.shapeNote + ']' : ''));
+      }
+      Utilities.sleep(150);
+    });
+    if (quoteOpps.length > 15) {
+      Logger.log('(... ' + (quoteOpps.length - 15) + ' more lead(s) not dissected)');
+    }
+  }
+
+  // ---- Documents & Contracts (quotes sent as documents live here).
+  //      v2.16: probed under BOTH API versions, and an unrecognized body is
+  //      dumped raw so the exact response can be wired up. ----
+  ['v3', '2021-07-28'].forEach(function (ver) {
+    try {
+      const dResp = ghlGet_(m, '/proposals/document', ver,
+        { locationId: locationId, limit: 20, skip: 0 });
+      const code = dResp.getResponseCode();
+      Logger.log('documents (Documents & Contracts, version ' + ver + ', first page): HTTP ' + code);
+      if (code !== 200) {
+        Logger.log('   ' + ghlErrText_(dResp));
+        return;
+      }
+      const raw = dResp.getContentText();
+      let dBody = null;
+      try { dBody = JSON.parse(raw); } catch (eJ) { dBody = null; }
+      const docs = dBody && (Array.isArray(dBody.documents) ? dBody.documents :
+        Array.isArray(dBody.proposals) ? dBody.proposals :
+        Array.isArray(dBody.data) ? dBody.data :
+        Array.isArray(dBody.docs) ? dBody.docs : null);
+      if (!docs) {
+        Logger.log('   UNRECOGNIZED response shape — raw body (first 300 chars): ' +
+          String(raw).substring(0, 300));
+        return;
+      }
+      Logger.log('documents total: ' + (dBody.total !== undefined ? dBody.total : '?') +
+        ', first page: ' + docs.length +
+        (Number(dBody.total || 0) === 0 && docs.length === 0
+          ? ' — the CRM reports NO Documents & Contracts records (if you can see quote PDFs there in the UI, tell your assistant: the token may lack document access).'
+          : ''));
+      docs.slice(0, 15).forEach(function (d) {
+        Logger.log('DOC: ' + (d.name || '(unnamed)') + ' | type ' + (d.type || '?') +
+          ' | status ' + (d.status || '?') + ' | created ' + (d.createdAt || '?') +
+          ' | recipients ' + ((d.recipients || []).map(function (rr) {
+            return rr.contactName || rr.email || rr.id;
+          }).join(', ') || 'none'));
+      });
+    } catch (e) {
+      Logger.log('documents dump (version ' + ver + ') failed: ' + e);
+    }
+    Utilities.sleep(200);
+  });
+
+  // ---- v2.20/21: media storage probe — the SAME location-wide /medias/files
+  //      query the Docs & Files index uses (both versions), so the true
+  //      shape of the response is on record; plus a type=image probe to
+  //      learn whether image files (JPG/PNG quotes) need a separate read. ----
+  ['v3', '2023-02-21'].forEach(function (ver) {
+    try {
+      const mResp = ghlGet_(m, '/medias/files', ver,
+        { altType: 'location', altId: locationId, type: 'file',
+          sortBy: 'updatedAt', sortOrder: 'desc', limit: '20' });
+      const mCode = mResp.getResponseCode();
+      Logger.log('media storage (location-wide, version ' + ver + '): HTTP ' + mCode);
+      if (mCode !== 200) {
+        Logger.log('   ' + ghlErrText_(mResp) +
+          ((mCode === 403 || mCode === 401)
+            ? '  <-- same fix: Media Storage / View (medias.readonly) scope.'
+            : ''));
+        return;
+      }
+      const mRaw = mResp.getContentText();
+      let mBody = null;
+      try { mBody = JSON.parse(mRaw); } catch (eJ) { mBody = null; }
+      const mFiles = mBody && (Array.isArray(mBody.files) ? mBody.files :
+        Array.isArray(mBody.data) ? mBody.data : null);
+      if (!mFiles) {
+        Logger.log('   UNRECOGNIZED response shape — raw body (first 300 chars): ' +
+          String(mRaw).substring(0, 300));
+        return;
+      }
+      Logger.log('media storage files (first 20): ' + mFiles.length +
+        (mBody.total !== undefined ? ' of ' + mBody.total : ''));
+      mFiles.slice(0, 20).forEach(function (f) {
+        Logger.log('FILE: ' + (f.name || '(unnamed)') +
+          ' | altType ' + (f.altType || '?') + ' | altId ' + (f.altId || '?') +
+          ' | parent ' + (f.parentId || '-') +
+          ' | url ' + String(f.url || f.path || '').split(/[?#]/)[0].substring(0, 90));
+      });
+    } catch (e) {
+      Logger.log('media storage probe (version ' + ver + ') failed: ' + e);
+    }
+    Utilities.sleep(200);
+  });
+  // image-type probe: quote files uploaded as JPG/PNG may sit under a
+  // different type than 'file' — one call shows whether that is so.
+  try {
+    const iResp = ghlGet_(m, '/medias/files', 'v3',
+      { altType: 'location', altId: locationId, type: 'image',
+        sortBy: 'updatedAt', sortOrder: 'desc', limit: '10' });
+    const iCode = iResp.getResponseCode();
+    Logger.log('media storage (type=image, v3): HTTP ' + iCode);
+    if (iCode === 200) {
+      const iRaw = iResp.getContentText();
+      let iBody = null;
+      try { iBody = JSON.parse(iRaw); } catch (eJ) { iBody = null; }
+      const iFiles = iBody && (Array.isArray(iBody.files) ? iBody.files :
+        Array.isArray(iBody.data) ? iBody.data : null);
+      if (iFiles) {
+        Logger.log('image files (first 10): ' + iFiles.length);
+        iFiles.slice(0, 10).forEach(function (f) {
+          Logger.log('IMG: ' + (f.name || '(unnamed)') +
+            ' | altType ' + (f.altType || '?') + ' | altId ' + (f.altId || '?'));
+        });
+      } else {
+        Logger.log('   UNRECOGNIZED image response — raw body (first 300 chars): ' +
+          String(iRaw).substring(0, 300));
+      }
+    } else {
+      Logger.log('   ' + ghlErrText_(iResp));
+    }
+  } catch (e) {
+    Logger.log('image-type probe failed: ' + e);
   }
   Logger.log('DONE — send ALL of this output to your assistant.');
 }
