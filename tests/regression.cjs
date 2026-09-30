@@ -6,6 +6,7 @@ const assert = require('node:assert/strict');
 const c = vm.createContext({ console, Utilities: { sleep: function () {} } });
 vm.runInContext(fs.readFileSync('Code.gs.js', 'utf8'), c);
 const realGetCfg_ = c.getCfg_;                 // v2.16: migration tests need the real one
+const realGhlGet_ = c.ghlGet_;                 // v2.22: retry tests need the real one (later tests replace c.ghlGet_)
 const R200 = (obj) => ({ getResponseCode: () => 200, getContentText: () => JSON.stringify(obj) });
 const R404 = () => ({ getResponseCode: () => 404, getContentText: () => '{}' });
 const R500 = () => ({ getResponseCode: () => 500, getContentText: () => '{}' });
@@ -642,6 +643,17 @@ assert.equal(mig.MOMENTUM.PIPELINE_MAP['Premium Written'].window,'month');
 // v2.17: closed sale is a STAGE — status 'won' migrates to '!lost'
 assert.equal(mig.MOMENTUM.PIPELINE_MAP['Policies Bound'].status,'!lost');
 assert.equal(mig.MOMENTUM.PIPELINE_MAP['Premium Written'].status,'!lost');
+// v2.22: the OLD Dashboard editor wrote status '' (any) over '!lost' on every Settings
+// save, letting lost deals count — '' migrates back; other columns are never touched.
+c.PropertiesService = { getScriptProperties: () => ({ getProperty: () => JSON.stringify({ MOMENTUM: { PIPELINE_MAP: {
+  'Policies Bound':  { pipeline: 'Insurance Quote Needed', stage: 'Closed sale', status: '', window: 'month' },
+  'Premium Written': { pipeline: 'Insurance Quote Needed', stage: 'Closed sale', status: '', window: 'month' },
+  'Lead/Ins Quotes': { pipeline: 'Insurance Quote Needed', stage: 'Follow up',   status: '', window: 'active' }
+} } }) }) };
+const mig2 = realGetCfg_();
+assert.equal(mig2.MOMENTUM.PIPELINE_MAP['Policies Bound'].status,'!lost');
+assert.equal(mig2.MOMENTUM.PIPELINE_MAP['Premium Written'].status,'!lost');
+assert.equal(mig2.MOMENTUM.PIPELINE_MAP['Lead/Ins Quotes'].status,'');     // an 'any' column stays 'any'
 delete c.PropertiesService;
 
 // ------------------- v2.16: Documents endpoint version fallback + honest failures
@@ -874,6 +886,240 @@ const rAmb=c.ghlResolveStageName_([{id:'A',name:'Follow up'},{id:'B',name:'Follo
 assert.equal(rAmb.id,'');                                                // several matches -> none
 assert.ok(/Follow up, Follow up 2/.test(rAmb.ambiguous));                // ...and the candidates are named
 
+// arrays built inside the vm context have another prototype: compare structurally via JSON
+const same=(a,b,msg)=>assert.equal(JSON.stringify(a),JSON.stringify(b),msg);
+// ===================================================== v2.22: FORMER AGENTS
+// Mark Brown and Todd Parker left. Saved Settings REPLACE the default agent
+// list wholesale, so a saved copy that still lists them must not bring them back.
+const defNames=JSON.parse(vm.runInContext('JSON.stringify(DEFAULT_CONFIG.AGENTS.map(a=>a.name))',c));
+same(defNames,['Daisy May','Ella Shaw','Macy Norman','Matthew Rademaker','Mitch Kean','Mason Morris']);
+same(JSON.parse(vm.runInContext('JSON.stringify(DEFAULT_CONFIG.FORMER_AGENTS)',c)),['Mark Brown','Todd Parker']);
+
+c.PropertiesService = { getScriptProperties: () => ({ getProperty: () => JSON.stringify({
+  AGENTS: [{name:'Daisy May',ghlUserId:'d1'},{name:'Mark Brown',ghlUserId:'m1'},{name:'  todd   PARKER '},{name:'Mason Morris'}],
+  BONUS: { REVIEWS: { google:{'Mark Brown':2,'Daisy May':1}, trustpilot:{'Todd Parker':1}, bbbfb:{} } }
+}) }) };
+const fa=realGetCfg_();   // REAL getCfg_ over a saved copy that still lists both
+same(fa.AGENTS.map(a=>a.name),['Daisy May','Mason Morris']);        // stripped at load
+same(fa.FORMER_AGENTS,['Mark Brown','Todd Parker']);                // default list applies to old saved copies
+same(Object.keys(fa.BONUS.REVIEWS.google),['Daisy May']);           // review counts cleaned too
+same(Object.keys(fa.BONUS.REVIEWS.trustpilot),[]);
+// clearing the list in Settings is respected (someone who came back)
+c.PropertiesService = { getScriptProperties: () => ({ getProperty: () => JSON.stringify({
+  AGENTS: [{name:'Daisy May'},{name:'Mark Brown'}], FORMER_AGENTS: []
+}) }) };
+same(realGetCfg_().AGENTS.map(a=>a.name),['Daisy May','Mark Brown']);
+// with NO saved settings at all the seed is already clean
+c.PropertiesService = { getScriptProperties: () => ({ getProperty: () => null }) };
+same(realGetCfg_().AGENTS.map(a=>a.name),defNames);
+delete c.PropertiesService;
+
+// name matching: exact, spacing/case, "(TL)" suffix — never a longer, different name
+const fset=c.formerAgentSet_({FORMER_AGENTS:['Mark Brown','Todd Parker']});
+assert.equal(c.isFormerAgentName_(fset,'Mark Brown'),true);
+assert.equal(c.isFormerAgentName_(fset,'  mark   BROWN '),true);
+assert.equal(c.isFormerAgentName_(fset,'Todd Parker (TL)'),true);
+assert.equal(c.isFormerAgentName_(fset,'Mark Brownlee'),false);
+assert.equal(c.isFormerAgentName_(fset,'Mark Runyon'),false);
+assert.equal(c.isFormerAgentName_(fset,'Total'),false);
+assert.equal(c.isFormerAgentName_(fset,''),false);
+same(c.normalizeNameList_('Mark Brown, todd  parker;MARK BROWN\n ,'),['Mark Brown','todd parker']);
+
+// ---- the doc table: their rows are REMOVED and the Total row no longer counts them
+vm.runInContext(`getCfg_ = function () { return {
+  AGENTS: [{name:'Daisy May'}, {name:'Mason Morris'}],
+  FORMER_AGENTS: ['Mark Brown','Todd Parker'],
+  POINTS: {AUTO:false, PER_OUTBOUND_CALL:1, PER_TALK_MINUTE:4} }; };`, c);
+const fv=[
+ ['Agent','Total Outbound + Inbound','Points Earned','Points Possible','% Achieved','Term Sheets','Lead/Ins Quotes','Policies Bound','Premium Written'],
+ ['Daisy May','0','50','100','50%','1','2/4','1','10,000'],
+ ['Mark Brown','0','25','100','25%','3','5/9','2','5,000'],
+ ['Mason Morris','0','75','100','75%','0','1/1','0','0'],
+ ['Todd Parker (TL)','0','10','100','10%','2','1/2','1','2,500'],
+ ['Total','0','999','400','999%','99','99/99','99','99']
+];
+const fcells=fv.map(row=>row.map(v=>({getText:()=>v,setText:n=>{v=n;}})));
+let removedCalls=[];
+const ftable={getNumRows:()=>fcells.length,getCell:(r,i)=>fcells[r][i],
+  getRow:r=>({getNumCells:()=>fcells[r].length,getCell:i=>fcells[r][i]}),
+  removeRow:r=>{removedCalls.push(fcells[r][0].getText()); fcells.splice(r,1);}};
+const fdata={}; for(const n of ['Daisy May','Mason Morris']) fdata[n]={outbound:null,firstLoad:null,socialMedia:null,cols:{}};
+const fsum={lines:[],problems:[]};
+c.fillTable_({getBody:()=>({getTables:()=>[ftable]})},fdata,new Date(),fsum);
+same(fcells.map(r=>r[0].getText()),['Agent','Daisy May','Mason Morris','Total']);
+same(removedCalls.sort(),['Mark Brown','Todd Parker (TL)']);          // bottom-up, never header/Total
+assert.equal(fcells[3][5].getText(),'1');            // Term Sheets   1 + 0        (was 6 with the two rows)
+assert.equal(fcells[3][6].getText(),'3/5');          // Lead/Ins      2/4 + 1/1    (was 8/16)
+assert.equal(fcells[3][7].getText(),'1');            // Policies      1 + 0
+assert.equal(fcells[3][8].getText(),'10,000');       // Premium       10,000 + 0
+assert.equal(fcells[3][2].getText(),'125');          // points earned 50 + 75
+assert.equal(fcells[3][3].getText(),'200');          // points possible 100 + 100
+assert.ok(fsum.lines.some(l=>/removed the row\(s\) of former agent\(s\): Mark Brown, Todd Parker \(TL\)/.test(l)));
+assert.ok(!fsum.problems.some(p=>/NOT in Settings|NO ROW/.test(p)),'no leftover warnings about the removed agents');
+// a second run on the already-clean doc removes nothing and says nothing
+removedCalls=[];
+const fsum2={lines:[],problems:[]};
+c.fillTable_({getBody:()=>({getTables:()=>[ftable]})},fdata,new Date(),fsum2);
+assert.equal(removedCalls.length,0);
+assert.ok(!fsum2.lines.some(l=>/former agent/.test(l)));
+// an agent who is BOTH current and listed as former keeps their row (current always wins)
+vm.runInContext(`getCfg_ = function () { return {
+  AGENTS: [{name:'Daisy May'}], FORMER_AGENTS: ['Daisy May'],
+  POINTS: {AUTO:false, PER_OUTBOUND_CALL:1, PER_TALK_MINUTE:4} }; };`, c);
+const gv=[['Agent','Total Outbound + Inbound','Lead/Ins Quotes'],['Daisy May','0','1/1'],['Total','0','1/1']];
+const gcells=gv.map(row=>row.map(v=>({getText:()=>v,setText:n=>{v=n;}})));
+const gtable={getNumRows:()=>gcells.length,getCell:(r,i)=>gcells[r][i],
+  getRow:r=>({getNumCells:()=>gcells[r].length,getCell:i=>gcells[r][i]}),
+  removeRow:r=>{throw new Error('must not remove a current agent');}};
+c.fillTable_({getBody:()=>({getTables:()=>[gtable]})},{'Daisy May':{outbound:null,firstLoad:null,socialMedia:null,cols:{}}},new Date(),{lines:[],problems:[]});
+assert.equal(gcells.length,3);
+
+// ---- saving Settings: a name in both lists means "they left"
+const savedProps={};
+c.PropertiesService = { getScriptProperties: () => ({
+  getProperty: k=>savedProps[k]||null, setProperty:(k,v)=>{savedProps[k]=v;} }) };
+c.CacheService = { getScriptCache: () => ({ get:()=>null, put:()=>{}, remove:()=>{} }) };
+const svRes=c.apiSaveSettings({ AGENTS:[{name:'Daisy May'},{name:'Mark Brown'}], FORMER_AGENTS:'Mark Brown, Todd Parker' });
+const svCfg=JSON.parse(savedProps[vm.runInContext('CONFIG_KEY',c)]);
+same(svCfg.AGENTS.map(a=>a.name),['Daisy May']);
+same(svCfg.FORMER_AGENTS,['Mark Brown','Todd Parker']);
+assert.ok(JSON.stringify(svRes).indexOf('Mark Brown is listed under Former agents')>-1);
+delete c.PropertiesService; delete c.CacheService;
+
+// ---- CRM: deals owned by a former agent are skipped + labelled (not anyone's number)
+//      and an UNREADABLE owner (deleted login of someone who left) no longer
+//      freezes the column when every report agent is otherwise accounted for.
+function crmFixture(teamUsers, ownerOf, extra){
+  vm.runInContext(`getCfg_ = function () { return {
+    AGENTS: [{name:'Daisy May'}, {name:'Mason Morris'}${extra&&extra.ghl?", {name:'Ella Shaw', ghlUserId:'u_ella'}":''}],
+    FORMER_AGENTS: ['Mark Brown','Todd Parker'],
+    POINTS: {AUTO:false, PER_OUTBOUND_CALL:1, PER_TALK_MINUTE:4},
+    MOMENTUM: { MODE:'api', API_TOKEN:'t', LOCATION_ID:'formerloc',
+      PIPELINE_MAP: { 'Lead/Ins Quotes': {pipeline:'Insurance Quote Needed', stage:'Follow up', status:'', window:'active'} },
+      MAX_QUOTE_CONTACT_LOOKUPS: 50, STAGE_FETCH_MAX_PAGES: 10 } }; };`, c);
+  c.GHL_RUN_CACHE = null;
+  c.ghlGet_=function(m,path,version,params){
+    if(path==='/opportunities/pipelines')return R200({pipelines:[
+      {id:'P1',name:'Insurance Quote Needed',stages:[{id:'S1',name:'Follow up'}]}]});
+    if(path==='/users/')return R200({users:teamUsers});
+    if(path.indexOf('/users/')===0)return (extra&&extra.userCode===403)
+      ?{getResponseCode:()=>403,getContentText:()=>'{}'}:R404();
+    if(path==='/proposals/document')return R200({documents:[],total:0});
+    if(path==='/medias/files')return R200({files:[]});
+    if(path==='/conversations/search')return R200({conversations:[],total:0});
+    if(path==='/opportunities/search')return R200({opportunities:Object.keys(ownerOf).map((id,i)=>
+      ({id:id,pipelineStageId:'S1',status:'open',assignedTo:ownerOf[id],contactId:'k'+i,name:'Lead '+id,updatedAt:'2026-09-20T00:00:00Z'})),
+      meta:{total:Object.keys(ownerOf).length}});
+    if(path.indexOf('/contacts/')===0)return R200({contact:{id:path.split('/')[2],name:'Client',customFields:[]}});
+    return R200({});
+  };
+}
+// 1) Mark's login still exists in the CRM: his deals are skipped and labelled.
+crmFixture([{id:'u_d',name:'Daisy May'},{id:'u_m',name:'Mark Brown'},{id:'u_mason',name:'Mason Morris'}],
+  {A:'u_d',B:'u_d',C:'u_m',D:'u_m',E:'u_mason'});
+const fdat1={'Daisy May':{cols:{}},'Mason Morris':{cols:{}}};
+const fsum1={lines:[],problems:[]};
+c.fetchMomentumApi_('2026-09-01T04:00:00Z',null,fdat1,fsum1);
+assert.equal(fdat1['Daisy May'].cols['Lead/Ins Quotes'],'2/0');
+assert.equal(fdat1['Mason Morris'].cols['Lead/Ins Quotes'],'1/0');
+assert.ok(fsum1.lines.some(l=>/Momentum attribution: Mark Brown \(former agent\) 2;/.test(l)),'former agent deals are listed, labelled');
+assert.ok(!fsum1.problems.some(p=>/incomplete; existing cells preserved/.test(p)));
+// 2) Mark's login was DELETED and the CRM will not even say so (HTTP 403 on /users/{id}):
+//    every doc agent is found by name in the team list, so the unreadable owner cannot be one of them.
+crmFixture([{id:'u_d',name:'Daisy May'},{id:'u_mason',name:'Mason Morris'}],
+  {A:'u_d',B:'u_d',C:'u_gone',D:'u_gone',E:'u_mason'},{userCode:403});
+const fdat2={'Daisy May':{cols:{}},'Mason Morris':{cols:{}}};
+const fsum2b={lines:[],problems:[]};
+c.fetchMomentumApi_('2026-09-01T04:00:00Z',null,fdat2,fsum2b);
+assert.equal(fdat2['Daisy May'].cols['Lead/Ins Quotes'],'2/0');           // published, NOT frozen at the old doc's numbers
+assert.equal(fdat2['Mason Morris'].cols['Lead/Ins Quotes'],'1/0');
+assert.ok(!fsum2b.problems.some(p=>/incomplete; existing cells preserved/.test(p)));
+assert.ok(fsum2b.lines.some(l=>/\(unreadable owner u_gone\) 2/.test(l)),'the unreadable owner is listed with its deal count');
+// 3) ...but when a report agent is NOT accounted for (not in the team list, no user id in
+//    Settings) an unreadable owner might be that agent, so the column stays preserved.
+crmFixture([{id:'u_d',name:'Daisy May'}],
+  {A:'u_d',B:'u_d',C:'u_gone'},{userCode:403});
+const fdat3={'Daisy May':{cols:{}},'Mason Morris':{cols:{}}};
+const fsum3={lines:[],problems:[]};
+c.fetchMomentumApi_('2026-09-01T04:00:00Z',null,fdat3,fsum3);
+assert.equal(fdat3['Daisy May'].cols['Lead/Ins Quotes'],undefined);       // nothing published -> old cells stay
+assert.ok(fsum3.problems.some(p=>/Lead\/Ins Quotes incomplete; existing cells preserved/.test(p)));
+
+// ---- the per-lead audit trail shows where each lead's quotes were found
+crmFixture([{id:'u_d',name:'Daisy May'},{id:'u_mason',name:'Mason Morris'}],{A:'u_d',B:'u_mason'});
+const realGhl=c.ghlGet_;
+c.ghlGet_=function(m,path,version,params){
+  if(path==='/opportunities/search'){
+    const r=JSON.parse(realGhl(m,path,version,params).getContentText());
+    r.opportunities[0].attachments=[{url:'https://x.test/a.pdf',name:'a.pdf'},{url:'https://x.test/b.pdf',name:'b.pdf'}];
+    return R200(r);
+  }
+  return realGhl(m,path,version,params);
+};
+const fdat4={'Daisy May':{cols:{}},'Mason Morris':{cols:{}}};
+const fsum4={lines:[],problems:[]};
+c.fetchMomentumApi_('2026-09-01T04:00:00Z',null,fdat4,fsum4);
+assert.equal(fdat4['Daisy May'].cols['Lead/Ins Quotes'],'1/2');
+assert.ok(fsum4.lines.some(l=>/Lead\/Ins Quotes detail/.test(l)&&/Daisy May: Lead A 2 \[custom-field files\]/.test(l)&&/Mason Morris: Lead B 0/.test(l)),
+  'audit line: lead, quotes, source');
+const fsum5={lines:[],problems:[]};
+c.fetchMomentumApi_('2026-09-01T04:00:00Z',null,{'Daisy May':{cols:{}},'Mason Morris':{cols:{}}},fsum5,true);  // bonus pass
+assert.ok(!fsum5.lines.some(l=>/Lead\/Ins Quotes detail/.test(l)),'the bonus pass does not repeat the audit line');
+
+// ---- v2.22: transient CRM failures (429 / 5xx / dropped connection) are retried
+// (one 429 used to silently become "no quote found" for that lead)
+c.ghlGet_=realGhlGet_;
+c.GHL_RUN_CACHE=null;
+const sleeps=[];
+c.Utilities.sleep=function(ms){sleeps.push(ms);};
+let fetchLog=[], fetchScript=[];
+c.UrlFetchApp={fetch:function(url){
+  fetchLog.push(url);
+  const nx=fetchScript.shift();
+  if(nx==='throw')throw new Error('dropped connection');
+  return nx;
+}};
+const RC=(code,hdrs)=>({getResponseCode:()=>code,getContentText:()=>'{}',getHeaders:()=>hdrs||{}});
+const mm={API_BASE:'https://services.test',API_TOKEN:'t'};
+// 429, 429, then 200 -> the 200 comes back after 3 fetches, backing off 1s then 2s
+fetchScript=[RC(429),RC(429),RC(200)];
+assert.equal(c.ghlGet_(mm,'/x','v3',{a:1}).getResponseCode(),200);
+assert.equal(fetchLog.length,3);
+same(sleeps,[1000,2000]);
+assert.equal(c.ghlRunCache_().retry.retried,2);
+// 5xx and a dropped connection are retried too
+fetchLog=[]; fetchScript=[RC(503),'throw',RC(200)];
+assert.equal(c.ghlGet_(mm,'/x').getResponseCode(),200);
+assert.equal(fetchLog.length,3);
+// final 4xx answers are NEVER retried (401/403 scope problems, 404 deleted, 422 bad param)
+for(const code of [401,403,404,422]){
+  fetchLog=[]; fetchScript=[RC(code),RC(200)];
+  assert.equal(c.ghlGet_(mm,'/x').getResponseCode(),code);
+  assert.equal(fetchLog.length,1,'HTTP '+code+' is final');
+}
+// Retry-After is honoured (capped at 10s)
+sleeps.length=0; fetchLog=[]; fetchScript=[RC(429,{'Retry-After':'3'}),RC(429,{'retry-after':'99'}),RC(200)];
+c.ghlGet_(mm,'/x');
+same(sleeps,[3000,10000]);
+// persistent failure: gives up after 4 attempts, returns the last response, counts it
+fetchLog=[]; fetchScript=[RC(429),RC(429),RC(429),RC(429),RC(200)];
+const gaveBefore=c.ghlRunCache_().retry.gaveUp;
+assert.equal(c.ghlGet_(mm,'/x').getResponseCode(),429);
+assert.equal(fetchLog.length,4);
+assert.equal(c.ghlRunCache_().retry.gaveUp,gaveBefore+1);
+// a connection that never comes back still throws (callers already catch it)
+fetchLog=[]; fetchScript=['throw','throw','throw','throw'];
+assert.throws(()=>c.ghlGet_(mm,'/x'),/dropped connection/);
+assert.equal(fetchLog.length,4);
+// the per-run wait budget (60s) stops retrying so a bad API day cannot eat the 6-minute limit
+c.ghlRunCache_().retry.waitedMs=60000;
+fetchLog=[]; fetchScript=[RC(429),RC(200)];
+assert.equal(c.ghlGet_(mm,'/x').getResponseCode(),429);
+assert.equal(fetchLog.length,1);
+c.GHL_RUN_CACHE=null;
+delete c.UrlFetchApp;
+c.Utilities.sleep=function(){};
+
 // --------------------------------------------------------------------- parity
 assert.equal(fs.readFileSync('Code.gs','utf8'),fs.readFileSync('Code.gs.js','utf8'));
 console.log('Regression checks passed: totals, dates, file dedup, comma-separated multi-file ' +
@@ -889,4 +1135,6 @@ console.log('Regression checks passed: totals, dates, file dedup, comma-separate
   'diagnostics, whole-stage window migration, stage-based Closed sale (open counts, ' +
   'lost excluded, bonus mode), worked-this-month Lead/Ins window with ' +
   'leads-count-always semantics, multi-stage Term Sheets (Follow up + Dead, ' +
-  'worked-this-month), Documents version fallback + honest failures, deliverable parity.');
+  'worked-this-month), Documents version fallback + honest failures, former agents ' +
+  '(getCfg_ strip, doc row removal + Total row, save-time cleanup, CRM deals skipped + labelled, ' +
+  'unreadable-owner rule), per-lead quote audit line, CRM 429/5xx retry, deliverable parity.');

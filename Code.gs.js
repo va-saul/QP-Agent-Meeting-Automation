@@ -1,3 +1,17 @@
+// v2.22 — FORMER AGENTS (Mark Brown, Todd Parker left). New setting
+//            FORMER_AGENTS (Dashboard -> Settings -> Agents -> "Former agents"):
+//            those names are stripped from AGENTS on every load (a saved
+//            Settings copy replaces the default list wholesale, so editing
+//            the defaults alone would change nothing), their rows are DELETED
+//            from the meeting-doc table (the Total row stops counting them),
+//            and their CRM deals are skipped and listed as "former agent".
+//            CRM robustness: 429 / 5xx / dropped connections are retried with
+//            a capped back-off instead of silently becoming "no quote found";
+//            a deleted owner login no longer freezes a column when every doc
+//            agent is otherwise accounted for; the morning email gains a
+//            per-lead "Lead/Ins Quotes detail" line (lead, quotes, source).
+//            Policies Bound / Premium Written status '' (written by the old
+//            Dashboard editor) migrates back to '!lost'.
 // v2.21 — Docs & Files quotes read from ONE location-wide media index
 //            (the per-contact media query is rejected for location-scoped
 //            tokens: "grants access to location X but you're requesting...");
@@ -431,12 +445,18 @@ const DEFAULT_CONFIG = {
     { name: 'Daisy May',         rcExtension: '', ghlUserId: '' },
     { name: 'Ella Shaw',         rcExtension: '', ghlUserId: '' },
     { name: 'Macy Norman',       rcExtension: '', ghlUserId: '' },
-    { name: 'Mark Brown',        rcExtension: '', ghlUserId: '' },
     { name: 'Matthew Rademaker', rcExtension: '', ghlUserId: '' },
     { name: 'Mitch Kean',        rcExtension: '', ghlUserId: '' },
-    { name: 'Todd Parker',       rcExtension: '', ghlUserId: '' },
     { name: 'Mason Morris',      rcExtension: '', ghlUserId: '' }
   ],
+
+  // v2.22 — agents who LEFT the company (Mark Brown, Todd Parker). Whatever
+  // an older saved Settings copy still lists under AGENTS, these names are
+  // stripped on every load, so they vanish from the meeting doc (their table
+  // rows are removed), the bonus table, the review tracker and the Dashboard.
+  // Their CRM deals are skipped and listed in the morning email as "former
+  // agent". Edit in Dashboard -> Settings -> Agents -> "Former agents".
+  FORMER_AGENTS: ['Mark Brown', 'Todd Parker'],
 
   // ---- RingCentral (calls + handle time) — guide Part B ----
   RINGCENTRAL: {
@@ -603,8 +623,11 @@ function getCfg_() {
     // v2.17: a closed deal is AT the Closed sale stage — its status is often
     // still 'open' (2 of September's 4 closed deals were). Count the stage,
     // exclude only 'lost'. User-confirmed 092726.
+    // v2.22: the old Dashboard mapping editor had no '!lost' choice, so every
+    // Settings save rewrote these two columns' status to '' (any status) and
+    // lost deals started counting. '' is never a deliberate choice here.
     ['Policies Bound', 'Premium Written'].forEach(function (col) {
-      if (pm[col] && pm[col].status === 'won') pm[col].status = '!lost';
+      if (pm[col] && (pm[col].status === 'won' || pm[col].status === '')) pm[col].status = '!lost';
     });
   }
   // v2.11: Points Possible counts EVERY working day so far this month
@@ -612,7 +635,69 @@ function getCfg_() {
   if (cfg.POINTS && cfg.POINTS.INCLUDE_MEETING_DAY === false) {
     cfg.POINTS.INCLUDE_MEETING_DAY = true;
   }
+  // v2.22: agents who left never appear anywhere — not in the doc, the bonus
+  // table, the review tracker or the Dashboard — even when an older saved
+  // Settings copy (which replaces the default AGENTS list wholesale) still
+  // lists them.
+  cfg.FORMER_AGENTS = normalizeNameList_(cfg.FORMER_AGENTS);
+  const former = formerAgentSet_(cfg);
+  if (cfg.FORMER_AGENTS.length) {
+    if (Array.isArray(cfg.AGENTS)) {
+      cfg.AGENTS = cfg.AGENTS.filter(function (a) {
+        return a && !former[normalizeName_(a.name)];
+      });
+    }
+    if (cfg.BONUS && cfg.BONUS.REVIEWS && typeof cfg.BONUS.REVIEWS === 'object') {
+      Object.keys(cfg.BONUS.REVIEWS).forEach(function (kind) {
+        const byAgent = cfg.BONUS.REVIEWS[kind];
+        if (!byAgent || typeof byAgent !== 'object') return;
+        Object.keys(byAgent).forEach(function (n) {
+          if (former[normalizeName_(n)]) delete byAgent[n];
+        });
+      });
+    }
+  }
   return cfg;
+}
+
+// v2.22: a list of names typed as "A, B; C" (or an array) -> clean, de-duplicated
+// array of display names.
+function normalizeNameList_(v) {
+  let arr = [];
+  if (Array.isArray(v)) arr = v;
+  else if (typeof v === 'string') arr = v.split(/[,;\n]+/);
+  const seen = {};
+  const out = [];
+  arr.forEach(function (n) {
+    const s = String(n === null || n === undefined ? '' : n).replace(/\s+/g, ' ').trim();
+    const k = normalizeName_(s);
+    if (!k || seen[k]) return;
+    seen[k] = true;
+    out.push(s);
+  });
+  return out;
+}
+
+// v2.22: normalized-name lookup of the agents who left (cfg.FORMER_AGENTS).
+function formerAgentSet_(cfg) {
+  const set = {};
+  ((cfg && cfg.FORMER_AGENTS) || []).forEach(function (n) {
+    const k = normalizeName_(n);
+    if (k) set[k] = true;
+  });
+  return set;
+}
+
+// v2.22: does a doc-table cell / CRM user name belong to an agent who left?
+// "Mark Brown" and "Mark Brown (TL)" match; "Mark Brownlee" does not.
+function isFormerAgentName_(former, name) {
+  const n = normalizeName_(name || '');
+  if (!n) return false;
+  if (former[n]) return true;
+  for (const k in former) {
+    if (n.indexOf(k + ' ') === 0 || n.indexOf(k + '(') === 0) return true;
+  }
+  return false;
 }
 
 function saveCfg_(cfg) {
@@ -1961,6 +2046,27 @@ function fetchMomentumApi_(fromIso, toIso, data, summary, forceWindow) {
       summary.lines.push('Momentum: team list read via ' + usersRes.how + '.');
     }
 
+    // ---- v2.22: who can an owner be? ---------------------------------------
+    // (a) agents who LEFT (Settings -> Former agents): their deals are not
+    //     anyone's number — skipped and reported as "former agent".
+    // (b) an owner id that cannot be read at all is NOT a doc agent when every
+    //     agent in this report is otherwise accounted for (a Momentum user id
+    //     in Settings, or found by name in the team list) — typically the
+    //     deleted login of someone who left. Such deals are skipped + listed
+    //     instead of freezing the whole column ("cells preserved — may be
+    //     stale"), which would keep the previous meeting's numbers.
+    const formerSet = formerAgentSet_(CONFIG);
+    const teamNameSet = {};
+    Object.keys(users || {}).forEach(function (id) { teamNameSet[normalizeName_(users[id])] = true; });
+    const reportedNames = Object.keys(data);
+    const everyAgentAccounted = reportedNames.length > 0 && reportedNames.every(function (nm) {
+      if (teamNameSet[normalizeName_(nm)]) return true;
+      return (CONFIG.AGENTS || []).some(function (a) {
+        return normalizeName_(a.name) === normalizeName_(nm) && !!a.ghlUserId;
+      });
+    });
+    const retryAtStart = Object.assign({ retried: 0, gaveUp: 0 }, ghlRunCache_().retry || {});
+
     // Documents & Contracts are stored at the location level rather than
     // inside the opportunity search response. Read them once and associate
     // quote-named documents with their contact IDs/names below. This is a
@@ -1975,6 +2081,7 @@ function fetchMomentumApi_(fromIso, toIso, data, summary, forceWindow) {
     const validColumns = {};
     let unattributed = 0, anyQuoteInfo = false, noQuoteSkipped = 0, quoteLookupErrors = 0;
     let quoteDocumentLeads = 0, quoteDocumentCount = 0, contactDocumentsRead = 0;
+    const leadAudit = {};                         // v2.22: agent -> ['Lead name 3 [source]', ...]
     const windowSkipped = {};                     // v2.18/19: leads not touched in the window, per column
     let skippedUnassigned = 0;
     const skippedNonAgent = {};
@@ -2082,8 +2189,17 @@ function fetchMomentumApi_(fromIso, toIso, data, summary, forceWindow) {
           //     preserves the cells (attribution really is incomplete).
           if (!uid) { skippedUnassigned++; return; }
           if (users[uid] || usersRes.knownMissing[uid] || agentName) {
-            const label = users[uid] || agentName || '(deleted user ' + uid + ')';
+            let label = users[uid] || agentName || '(deleted user ' + uid + ')';
+            if (isFormerAgentName_(formerSet, label)) label += ' (former agent)';   // v2.22
             skippedNonAgent[label] = (skippedNonAgent[label] || 0) + 1;
+            return;
+          }
+          if (everyAgentAccounted) {
+            // v2.22: the owner's login cannot be read (deleted — typically
+            // someone who left) and every agent in this report is otherwise
+            // accounted for, so this deal is nobody's number: skip + list it.
+            const gone = '(unreadable owner ' + uid + ')';
+            skippedNonAgent[gone] = (skippedNonAgent[gone] || 0) + 1;
             return;
           }
           delete validColumns[col]; // unknown ownership makes this column incomplete
@@ -2129,6 +2245,13 @@ function fetchMomentumApi_(fromIso, toIso, data, summary, forceWindow) {
           c[col].leads++;
           c[col].quotes += q;
           if (q === 0) noQuoteSkipped++;
+          // v2.22: per-lead audit trail — which lead produced how many quotes,
+          // and from which source — so any mismatch against the CRM is one
+          // glance in the morning email instead of a guess.
+          if (!leadAudit[agentName]) leadAudit[agentName] = [];
+          leadAudit[agentName].push(
+            String(o.name || (o.contact && o.contact.name) || ('lead ' + (o.id || '?'))).substring(0, 28) +
+            ' ' + q + (q > 0 && quoteResult.source ? ' [' + quoteResult.source + ']' : ''));
         } else {
           c[col] = (c[col] || 0) + 1;
         }
@@ -2195,6 +2318,26 @@ function fetchMomentumApi_(fromIso, toIso, data, summary, forceWindow) {
       return cc + ': ' + colTotals[cc];
     });
     summary.lines.push('Momentum totals: ' + (totParts.join(' | ') || 'nothing counted') + '.');
+    if (!forceWindow) {
+      const auditParts = Object.keys(leadAudit).map(function (an) {
+        const list = leadAudit[an];
+        return an + ': ' + list.slice(0, 25).join(', ') +
+          (list.length > 25 ? ', +' + (list.length - 25) + ' more' : '');
+      });
+      if (auditParts.length) {
+        summary.lines.push('Lead/Ins Quotes detail (lead, quotes, where found) — ' + auditParts.join(' | '));
+      }
+    }
+    const retryNow = ghlRunCache_().retry || { retried: 0, gaveUp: 0 };
+    const retriedThisPass = (retryNow.retried || 0) - retryAtStart.retried;
+    const gaveUpThisPass = (retryNow.gaveUp || 0) - retryAtStart.gaveUp;
+    if (retriedThisPass > 0) {
+      summary.lines.push('Momentum: ' + retriedThisPass + ' request(s) hit a rate limit / server hiccup and were retried automatically.');
+    }
+    if (gaveUpThisPass > 0) {
+      summary.problems.push('Momentum: ' + gaveUpThisPass + ' request(s) still failed after 3 retries (rate limit / ' +
+        'server error) — the affected leads may undercount. Re-run in a few minutes.');
+    }
     const qStats = contactCache.__stats ||
       { fails: 0, skips: 0, max: 0, failCodes: {}, failSample: '',
         convFails: 0, convSkips: 0, convMax: 0, convFailCodes: {}, convFailSample: '',
@@ -2810,14 +2953,55 @@ function ghlGet_(m, path, version, params) {
       return encodeURIComponent(k) + '=' + encodeURIComponent(params[k]);
     }).join('&');
   }
-  return UrlFetchApp.fetch(url, {
+  const opts = {
     method: 'get', muteHttpExceptions: true,
     headers: {
       'Authorization': 'Bearer ' + m.API_TOKEN,
       'Accept': 'application/json',
       'Version': version || '2021-07-28'
     }
-  });
+  };
+  // v2.22: TRANSIENT failures — 429 (rate limit), 5xx, a dropped connection —
+  // are retried with a short back-off. Before, one 429 in the early-morning
+  // run silently became "no quote found" for that lead and the Lead/Ins
+  // Quotes number came out low. The wait is capped per call (Retry-After is
+  // honoured) and per run, so a bad API day can never eat the 6-minute
+  // Apps Script limit; 4xx answers (401/403/404/422) are final and never retried.
+  const run = ghlRunCache_();
+  if (!run.retry) run.retry = { waitedMs: 0, retried: 0, gaveUp: 0 };
+  const MAX_WAIT_PER_RUN_MS = 60000;
+  let resp = null;
+  let lastErr = null;
+  for (let attempt = 0; attempt < 4; attempt++) {
+    resp = null;
+    try {
+      resp = UrlFetchApp.fetch(url, opts);
+      lastErr = null;
+    } catch (e) {
+      lastErr = e;
+    }
+    if (resp) {
+      const code = resp.getResponseCode();
+      if (code !== 429 && code < 500) return resp;      // success or a final 4xx
+    }
+    if (attempt === 3 || run.retry.waitedMs >= MAX_WAIT_PER_RUN_MS) {
+      run.retry.gaveUp++;
+      break;
+    }
+    let waitMs = 1000 * Math.pow(2, attempt);            // 1s, 2s, 4s
+    if (resp) {
+      try {
+        const hdrs = resp.getHeaders ? resp.getHeaders() : null;
+        const retryAfter = Number(hdrs && (hdrs['Retry-After'] || hdrs['retry-after']));
+        if (retryAfter > 0) waitMs = Math.min(10000, retryAfter * 1000);
+      } catch (eH) { /* no header — keep the default wait */ }
+    }
+    run.retry.retried++;
+    run.retry.waitedMs += waitMs;
+    Utilities.sleep(waitMs);
+  }
+  if (resp) return resp;
+  throw lastErr;
 }
 
 function ghlErrText_(resp) {
@@ -3116,7 +3300,7 @@ function ghlQuoteDocumentsForOpportunity_(o, carriers, m, locationId, contactCac
   opportunityFiles.keys.concat(contactFiles.keys).forEach(function (key) { uniqueFiles[key] = true; });
   const fileCount = Object.keys(uniqueFiles).length;
   if (fileCount > 0) {
-    return { documents: fileCount, carrierQuotes: 0, contactRead: contactRead };
+    return { documents: fileCount, carrierQuotes: 0, contactRead: contactRead, source: 'custom-field files' };
   }
 
   // 3. linked Documents & Contracts — matched on the ids/names we have. (A
@@ -3125,7 +3309,7 @@ function ghlQuoteDocumentsForOpportunity_(o, carriers, m, locationId, contactCac
   if (quoteDocIndex && !quoteDocIndex.failed) {
     const linkedDocuments = ghlCountLinkedQuoteDocuments_(o, contact, quoteDocIndex);
     if (linkedDocuments > 0) {
-      return { documents: linkedDocuments, carrierQuotes: 0, contactRead: contactRead };
+      return { documents: linkedDocuments, carrierQuotes: 0, contactRead: contactRead, source: 'Documents & Contracts' };
     }
   }
 
@@ -3146,7 +3330,7 @@ function ghlQuoteDocumentsForOpportunity_(o, carriers, m, locationId, contactCac
     }
     if (!docsCached && docs.shapeNote && !stats.mediaShapeNote) stats.mediaShapeNote = docs.shapeNote;
     if (docs.count > 0) {
-      return { documents: docs.count, carrierQuotes: 0, contactRead: contactRead };
+      return { documents: docs.count, carrierQuotes: 0, contactRead: contactRead, source: 'Docs & Files' };
     }
   }
 
@@ -3168,7 +3352,7 @@ function ghlQuoteDocumentsForOpportunity_(o, carriers, m, locationId, contactCac
     }
     if (!wasCached && conv.shapeNote && !stats.convShapeNote) stats.convShapeNote = conv.shapeNote;
     if (conv.count > 0) {
-      return { documents: conv.count, carrierQuotes: 0, contactRead: contactRead };
+      return { documents: conv.count, carrierQuotes: 0, contactRead: contactRead, source: 'conversation attachments' };
     }
   }
 
@@ -3180,10 +3364,12 @@ function ghlQuoteDocumentsForOpportunity_(o, carriers, m, locationId, contactCac
     relations: (o && o.relations) || [],
     contact: contact || (o && o.contact) || {}
   };
+  const legacyQuotes = m && m.LEGACY_CARRIER_QUOTES ? ghlCountCarrierQuotes_(fallbackObject, carriers) : 0;
   return {
     documents: 0,
-    carrierQuotes: m && m.LEGACY_CARRIER_QUOTES ? ghlCountCarrierQuotes_(fallbackObject, carriers) : 0,
-    contactRead: contactRead
+    carrierQuotes: legacyQuotes,
+    contactRead: contactRead,
+    source: legacyQuotes > 0 ? 'carrier names (legacy)' : ''
   };
 }
 
@@ -3691,6 +3877,32 @@ function fillTable_(doc, data, now, summary) {
     else if (h.indexOf('premium finance') > -1) col.premFin = c;
     else if (h.indexOf('policies') > -1) col.policies = c;
     else if (h.indexOf('premium written') > -1) col.premWritten = c;
+  }
+
+  // ---- v2.22: rows of agents who LEFT are removed. The new doc is a copy of
+  //      the previous one, so without this their rows would come back every
+  //      meeting (frozen at their last numbers) and still feed the Total row.
+  //      Only names listed under Settings -> Former agents are ever removed;
+  //      the header row and the Total row are never touched.
+  const formerSet = formerAgentSet_(CONFIG);
+  if (Object.keys(formerSet).length) {
+    const currentSet = {};
+    (CONFIG.AGENTS || []).forEach(function (a) { currentSet[normalizeName_(a.name)] = true; });
+    const removedRows = [];
+    for (let r = table.getNumRows() - 1; r >= 1; r--) {
+      const rowName = table.getCell(r, col.agent === undefined ? 0 : col.agent).getText().trim();
+      const rowKey = normalizeName_(rowName);
+      if (!rowKey || rowKey.indexOf('total') === 0) continue;
+      if (currentSet[rowKey]) continue;                    // a current agent always wins
+      if (isFormerAgentName_(formerSet, rowName)) {
+        table.removeRow(r);
+        removedRows.push(rowName);
+      }
+    }
+    if (removedRows.length) {
+      summary.lines.push('Table: removed the row(s) of former agent(s): ' +
+        removedRows.reverse().join(', ') + '.');
+    }
   }
 
   let rowsUpdated = 0;
@@ -4349,6 +4561,23 @@ function apiSaveSettings(newCfg) {
     if (!newCfg.NOTIFY_EMAIL) warnings.push('Notification email is empty — no morning report will be sent.');
     if (R.ENABLED && (!R.CLIENT_ID || !R.CLIENT_SECRET || !R.JWT)) {
       warnings.push('RingCentral is ON but its credentials are incomplete.');
+    }
+    // v2.22: Former agents — tidy the list, and never keep one of them as an
+    // active agent (a name in both lists means "they left").
+    if (newCfg.FORMER_AGENTS !== undefined) {
+      newCfg.FORMER_AGENTS = normalizeNameList_(newCfg.FORMER_AGENTS);
+      const formerNow = formerAgentSet_(newCfg);
+      if (Array.isArray(newCfg.AGENTS) && newCfg.FORMER_AGENTS.length) {
+        const keptAgents = [];
+        newCfg.AGENTS.forEach(function (a) {
+          if (a && formerNow[normalizeName_(a.name)]) {
+            warnings.push(a.name + ' is listed under Former agents, so they were taken off the active agents.');
+          } else {
+            keptAgents.push(a);
+          }
+        });
+        newCfg.AGENTS = keptAgents;
+      }
     }
     if (!Array.isArray(newCfg.AGENTS) || !newCfg.AGENTS.length) {
       warnings.push('No agents configured.');

@@ -229,6 +229,16 @@
           <tbody></tbody>
         </table>
         <button class="btn" style="margin-top:8px;" onclick="addAgentRow('', '', '')">+ Add agent</button>
+        <div class="field" style="margin-top:14px;max-width:640px;">
+          <label>Former agents &mdash; people who left (separate names with commas)</label>
+          <input type="text" id="s_formerAgents" placeholder="e.g. Mark Brown, Todd Parker">
+          <div class="muted" style="margin-top:4px;">
+            These names disappear from the dashboard and every report. On the next meeting-doc run
+            their rows are deleted from the table (so the Total row stops counting them), and their CRM
+            deals are skipped and listed in the morning email as &ldquo;former agent&rdquo;.
+            To let someone back in, remove the name here and add them under Agents.
+          </div>
+        </div>
       </div>
 
       <div class="sec">
@@ -739,9 +749,37 @@ function exportCsv() {
 }
 
 /* =============================== settings =============================== */
+// Mark Brown and Todd Parker left. The real list lives in Settings -> Agents ->
+// "Former agents" (saved with the other settings); this seed only applies while
+// an older Code.gs that does not send FORMER_AGENTS is still deployed.
+var FORMER_FALLBACK = ['Mark Brown', 'Todd Parker'];
+
+function normName(n) { return String(n || '').replace(/\s+/g, ' ').trim().toLowerCase(); }
+function parseNames(text) {
+  var seen = {}, out = [];
+  String(text || '').split(/[,;\n]+/).forEach(function (n) {
+    var s = n.replace(/\s+/g, ' ').trim();
+    if (!s || seen[normName(s)]) return;
+    seen[normName(s)] = true;
+    out.push(s);
+  });
+  return out;
+}
+function isFormerAgent(name, list) {
+  var n = normName(name);
+  return (list || []).some(function (f) { return normName(f) === n; });
+}
+
 function loadSettings(cb) {
   call('apiGetSettings').then(function (cfg) {
     SETTINGS = cfg;
+    // People who left never show up: not as chips, not in the tables or charts,
+    // not in the review tracker, not in the agents list. The server already
+    // strips them; this keeps the page right even against an older Code.gs.
+    SETTINGS.FORMER_AGENTS = Array.isArray(cfg.FORMER_AGENTS) ? cfg.FORMER_AGENTS : FORMER_FALLBACK.slice();
+    SETTINGS.AGENTS = (SETTINGS.AGENTS || []).filter(function (a) {
+      return !isFormerAgent(a.name, SETTINGS.FORMER_AGENTS);
+    });
     SETTINGS.AGENTS.forEach(function (a) { if (!(a.name in AGENT_SELECTION)) AGENT_SELECTION[a.name] = true; });
     renderChips();
     fillSettingsForm();
@@ -780,6 +818,7 @@ function fillSettingsForm() {
   var tb = el('agentRows').querySelector('tbody');
   tb.innerHTML = '';
   (c.AGENTS || []).forEach(function (a) { appendAgentRow(a.name, a.rcExtension, a.ghlUserId); });
+  el('s_formerAgents').value = (c.FORMER_AGENTS || []).join(', ');
 
   var bn = c.BONUS || {};
   el('s_bnStart').value = bn.START || '';
@@ -799,7 +838,9 @@ function fillSettingsForm() {
   pt.innerHTML = '';
   Object.keys(c.MOMENTUM.PIPELINE_MAP || {}).forEach(function (col) {
     var e = c.MOMENTUM.PIPELINE_MAP[col] || {};
-    addPipeMapRow(col, e.pipeline || '', e.stage || '', e.status || '', e.window || 'all');
+    // Term Sheets counts several stages (Follow up + Dead): show them all, comma-separated
+    var stageText = (e.stages && e.stages.length) ? e.stages.join(', ') : (e.stage || '');
+    addPipeMapRow(col, e.pipeline || '', stageText, e.status || '', e.window || 'all');
   });
 }
 
@@ -836,18 +877,21 @@ function addPipeMapRow(col, pipeline, stage, status, win) {
   var colSel = '<select class="p-col" style="width:100%">' + cols.map(function (o) {
     return '<option' + (o === col ? ' selected' : '') + '>' + o + '</option>';
   }).join('') + '</select>';
-  var stOpts = ['', 'open', 'won', 'lost', 'abandoned'];
+  // '!lost' (= any status except lost) is what Policies Bound / Premium Written use:
+  // a closed deal sits AT the Closed sale stage and its status is often still 'open'.
+  var stOpts = [['', 'any'], ['!lost', 'not lost'], ['open', 'open'], ['won', 'won'], ['lost', 'lost'], ['abandoned', 'abandoned']];
   var stSel = '<select class="p-status" style="width:100%">' + stOpts.map(function (o) {
-    return '<option value="' + o + '"' + (o === status ? ' selected' : '') + '>' + (o === '' ? 'any' : o) + '</option>';
+    return '<option value="' + o[0] + '"' + (o[0] === status ? ' selected' : '') + '>' + o[1] + '</option>';
   }).join('') + '</select>';
-  var wOpts = [['all', 'whole board'], ['month', 'this month']];
+  // 'active' = worked this month (Term Sheets, Lead/Ins Quotes); 'month' = closed this month
+  var wOpts = [['all', 'whole board'], ['active', 'worked this month'], ['month', 'closed this month']];
   var wSel = '<select class="p-window" style="width:100%">' + wOpts.map(function (a) {
     return '<option value="' + a[0] + '"' + (a[0] === win ? ' selected' : '') + '>' + a[1] + '</option>';
   }).join('') + '</select>';
   tr.innerHTML =
     '<td>' + colSel + '</td>' +
     '<td><input type="text" class="p-pipe" value="' + esc(pipeline) + '" placeholder="e.g. Factoring" style="width:100%"></td>' +
-    '<td><input type="text" class="p-stage" value="' + esc(stage) + '" placeholder="e.g. Follow Up" style="width:100%"></td>' +
+    '<td><input type="text" class="p-stage" value="' + esc(stage) + '" placeholder="e.g. Follow up  (several: Follow up, Dead)" style="width:100%"></td>' +
     '<td>' + stSel + '</td>' +
     '<td>' + wSel + '</td>' +
     '<td><button class="icon-btn" title="Remove">✕</button></td>';
@@ -901,10 +945,12 @@ function fillReviewRows(c) {
 }
 
 function collectSettings() {
+  var former = parseNames(el('s_formerAgents').value);
   var agents = [];
   el('agentRows').querySelectorAll('tbody tr').forEach(function (tr) {
     var name = tr.querySelector('.a-name').value.trim();
     if (!name) return;
+    if (isFormerAgent(name, former)) return;       // listed as former = they left
     agents.push({
       name: name,
       rcExtension: tr.querySelector('.a-ext').value.trim(),
@@ -916,9 +962,12 @@ function collectSettings() {
     var col = tr.querySelector('.p-col').value;
     var pipe = tr.querySelector('.p-pipe').value.trim();
     if (!col || !pipe) return;
+    var stageNames = tr.querySelector('.p-stage').value.split(',')
+      .map(function (x) { return x.trim(); }).filter(Boolean);
     pipeMap[col] = {
       pipeline: pipe,
-      stage: tr.querySelector('.p-stage').value.trim(),
+      stage: stageNames[0] || '',
+      stages: stageNames.length > 1 ? stageNames : [],
       status: tr.querySelector('.p-status').value,
       window: tr.querySelector('.p-window').value
     };
@@ -957,6 +1006,7 @@ function collectSettings() {
     PARENT_FOLDER_ID: el('s_folderId').value.trim(),
     NOTIFY_EMAIL: [el('s_email').value.trim(), el('s_email2').value.trim()].filter(Boolean).join(','),
     AGENTS: agents,
+    FORMER_AGENTS: former,
     RINGCENTRAL: {
       ENABLED: el('s_rcEnabled').value === 'true',
       SERVER: (SETTINGS && SETTINGS.RINGCENTRAL.SERVER) || 'https://platform.ringcentral.com',

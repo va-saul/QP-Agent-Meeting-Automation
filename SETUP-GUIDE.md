@@ -32,6 +32,10 @@ create a dated folder → copy the previous meeting doc → rename it → update
 
 8. **Social Media Line Answered comes from the Social Media call queue** — the same numbers as RingCentral's Queue Reporting (calls answered from the queue per agent). Premium Written shows **Pending** when a policy is Won but the CRM has no premium on it. The Total row sums Premium Written and totals Lead/Ins Quotes as "leads/quotes".
 
+9. **Agents who leave (v2.22).** Type their names in **Dashboard → Settings → Agents → Former agents** (comma-separated) and save. From then on they disappear from the dashboard (filter chips, tables, charts, review tracker), every report and the bonus table, and the next meeting-doc run **deletes their rows from the table** — so the Total row stops counting them. Their CRM deals are skipped and shown in the morning email as "… (former agent) N". Mark Brown and Todd Parker are already listed. *Why a separate list:* saved Settings replace the built-in agent list wholesale, so removing a name from the code alone would not have removed it from your saved Settings.
+10. **More reliable CRM pulls (v2.22).** Momentum requests that hit a rate limit (429), a server error (5xx) or a dropped connection are retried automatically (short back-off, capped per run) instead of silently counting "no quote" for that lead. A deleted owner login (typically someone who left) no longer freezes a whole column at the previous meeting's numbers when every doc agent is otherwise accounted for. The morning email now also contains a **"Lead/Ins Quotes detail"** line — each lead, how many quotes it got, and **where** they were found (custom-field files / Documents & Contracts / Docs & Files / conversation attachments) — so any difference from the CRM can be traced to one lead.
+11. **The Momentum mapping editor is now safe to save (v2.22).** It previously could not show "not lost" (Policies Bound / Premium Written), "worked this month" (Term Sheets / Lead/Ins Quotes) or Term Sheets' two stages, and silently overwrote them on every Save (so lost deals started counting as policies). All three are now editable (several stages: `Follow up, Dead`), and a previously saved "any status" on Policies Bound / Premium Written is repaired to "not lost".
+
 *Parts A–D below are still correct; where anything differs, the list above wins.*
 
 ## The 2 files (both go into ONE Apps Script project)
@@ -57,7 +61,7 @@ Settings live in the script's private property store and are edited from the das
 | % Achieved | Calculated | ✅ Automatic (whenever Points Earned + Possible are numbers) |
 | Analytics, filters, charts, CSV export | RingCentral + Momentum | ✅ The dashboard — comes with Part A |
 
-**Safety:** the script never deletes anything. Worst case, you delete a duplicated folder by hand. Running it twice on the same day just refreshes the same doc.
+**Safety:** the script never deletes files or folders, and never touches an earlier meeting doc. The only thing it ever removes is the table row of an agent you listed under **Former agents**, and only inside the doc it is building (a copy). Worst case, you delete a duplicated folder by hand. Running it twice on the same day just refreshes the same doc.
 
 ---
 
@@ -206,6 +210,7 @@ Month rollover (October 1st, etc.) is automatic: production month changes and th
 
 - **Can I run it manually?** Yes — dashboard 📄 tab. Refreshes today's doc; never duplicates.
 - **New agent joins?** Add them in Settings (name + extension) and add their row in the doc's table.
+- **An agent leaves?** Settings → Agents → **Former agents** → type the name → Save, then click ▶ Run now (📄 tab) for today's date. Their row is removed from the doc and the Total row recalculates. (Don't just delete them from the agents list — the doc row would stay.) If they come back, remove the name from Former agents and add them under Agents again.
 - **Meeting skipped on a holiday?** Nothing happens; the next run copies the most recent previous doc, so the chain never breaks.
 - **The "Total" row?** Left blank like today — say the word and I'll add auto-summing.
 - **Logs?** Apps Script → **Executions**.
