@@ -231,7 +231,7 @@
         <button class="btn" style="margin-top:8px;" onclick="addAgentRow('', '', '')">+ Add agent</button>
         <div class="field" style="margin-top:14px;max-width:640px;">
           <label>Former agents &mdash; people who left (separate names with commas)</label>
-          <input type="text" id="s_formerAgents" placeholder="e.g. Mark Brown, Todd Parker">
+          <input type="text" id="s_formerAgents" placeholder="e.g. First Last, First Last">
           <div class="muted" style="margin-top:4px;">
             These names disappear from the dashboard and every report. On the next meeting-doc run
             their rows are deleted from the table (so the Total row stops counting them), and their CRM
@@ -283,6 +283,11 @@
           <div class="field"><label>Sheet: spreadsheet ID</label><input type="text" id="s_momSs"></div>
           <div class="field"><label>Sheet: tab name</label><input type="text" id="s_momTab"></div>
           <div class="field"><label>Sheet: agent column</label><input type="text" id="s_momAgentCol" maxlength="3"></div>
+          <div class="field"><label>Lead/Ins Quotes — files a customer sent in (loss runs, licenses, applications…)</label>
+            <select id="s_momCountReceived">
+              <option value="false">Don’t count — only quotes my agents sent</option>
+              <option value="true">Count them as quotes too</option>
+            </select></div>
         </div>
         <div style="margin-top:10px;">
           <div class="muted">Pipeline → table column mapping (API mode):</div>
@@ -813,6 +818,7 @@ function fillSettingsForm() {
   el('s_momSs').value = c.MOMENTUM.SHEET.SPREADSHEET_ID || '';
   el('s_momTab').value = c.MOMENTUM.SHEET.TAB_NAME || '';
   el('s_momAgentCol').value = c.MOMENTUM.SHEET.AGENT_COLUMN || 'A';
+  el('s_momCountReceived').value = String(c.MOMENTUM.QUOTE_COUNT_RECEIVED === true);
   el('s_hdrDate').value = String(c.HEADER.PUT_DATE_IN_HEADER !== false);
 
   var tb = el('agentRows').querySelector('tbody');
@@ -1028,6 +1034,7 @@ function collectSettings() {
       API_BASE: el('s_momBase').value.trim() || 'https://services.leadconnectorhq.com',
       API_TOKEN: getPw('s_momToken'),
       LOCATION_ID: el('s_momLoc').value.trim(),
+      QUOTE_COUNT_RECEIVED: el('s_momCountReceived').value === 'true',
       PIPELINE_MAP: pipeMap,
       SHEET: {
         SPREADSHEET_ID: el('s_momSs').value.trim(),

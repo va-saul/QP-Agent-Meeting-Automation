@@ -12,6 +12,20 @@
 //            per-lead "Lead/Ins Quotes detail" line (lead, quotes, source).
 //            Policies Bound / Premium Written status '' (written by the old
 //            Dashboard editor) migrates back to '!lost'.
+//            QUOTES = WHAT THE AGENT SENT: the conversation-attachment source
+//            counted EVERY file on a lead's email/SMS threads, including the
+//            customer's own loss runs, driver lists, licenses and applications
+//            (direction 'inbound' = the Docs & Files "Received" folder), which
+//            inflated Lead/Ins Quotes. Inbound files are now reported but not
+//            counted (Settings -> Momentum -> QUOTE_COUNT_RECEIVED switches
+//            that back on). The per-lead audit line also shows the file names
+//            found and the dates that put the lead in the month.
+//            DOCS & FILES (media storage): per HighLevel's public reference,
+//            GET /medias/files takes altType=location only — it lists the
+//            shared media library, not a lead's Docs & Files panel, and no
+//            public call lists a contact's hand-uploaded (Internal) files.
+//            The v2.20/v2.21 source stays (harmless) but the email now says
+//            when it finds nothing attached to contacts.
 // v2.21 — Docs & Files quotes read from ONE location-wide media index
 //            (the per-contact media query is rejected for location-scoped
 //            tokens: "grants access to location X but you're requesting...");
@@ -517,6 +531,7 @@ const DEFAULT_CONFIG = {
     // v2.15 tuning (defaults are safe; no Dashboard field needed):
     MAX_QUOTE_CONTACT_LOOKUPS: 300,  // per run: contact records checked for quote files
     QUOTE_CONVERSATION_ATTACHMENTS: true, // quotes emailed/texted to leads count as documents
+    QUOTE_COUNT_RECEIVED: false,          // v2.22: false = only files the AGENT SENT count as quotes; files a customer sent in (loss runs, licenses, applications) do not
     MAX_QUOTE_CONVERSATION_LOOKUPS: 200,  // per run: conversation API calls for quote attachments
     QUOTE_DOCS_FILES: true,               // contact Docs & Files panel (Internal/Sent/Received) counts
     MAX_QUOTE_MEDIA_LOOKUPS: 100,         // per run: media-storage PAGES for the location-wide Docs & Files index
@@ -2251,7 +2266,9 @@ function fetchMomentumApi_(fromIso, toIso, data, summary, forceWindow) {
           if (!leadAudit[agentName]) leadAudit[agentName] = [];
           leadAudit[agentName].push(
             String(o.name || (o.contact && o.contact.name) || ('lead ' + (o.id || '?'))).substring(0, 28) +
-            ' ' + q + (q > 0 && quoteResult.source ? ' [' + quoteResult.source + ']' : ''));
+            ' ' + q + (q > 0 && quoteResult.source ? ' [' + quoteResult.source + ']' : '') +
+            (quoteResult.detail ? ' {' + quoteResult.detail + '}' : '') +
+            ' (' + ghlOppDatesLabel_(o) + ')');
         } else {
           c[col] = (c[col] || 0) + 1;
         }
@@ -2451,6 +2468,17 @@ function fetchMomentumApi_(fromIso, toIso, data, summary, forceWindow) {
       summary.lines.push('Momentum Docs & Files: ' + qStats.mediaIndexed + ' file(s) read from ' +
         'the CRM\u2019s media storage (' + qStats.mediaContactFiles + ' attached to contacts)' +
         (qStats.mediaCapped ? ' — stopped early at the page/budget cap; if the CRM holds more files, raise MAX_QUOTE_MEDIA_LOOKUPS.' : '.'));
+      // v2.22: say what "0 attached to contacts" MEANS. HighLevel's media API
+      // (GET /medias/files, altType=location) lists the location's shared media
+      // library; per its public reference it has no contact association, and
+      // no public endpoint lists the files inside a lead's Docs & Files panel.
+      if (!qStats.mediaContactFiles) {
+        summary.lines.push('Momentum: NOTE — no media-storage file belongs to a contact (the media API lists the ' +
+          'shared media library only). Files uploaded BY HAND into a lead\u2019s Docs & Files panel (Internal) are not ' +
+          'exposed by the CRM\u2019s public API, so they cannot be counted. A quote is counted when it was sent to the ' +
+          'lead through the CRM (email/text attachment), sits in a file-upload field on the lead/contact, or is a ' +
+          'Documents & Contracts record — see \"Lead/Ins Quotes detail\" above for where each lead\u2019s quotes were found.');
+      }
     }
     if (mediaSkipsThisPass > 0) {
       summary.problems.push('Momentum: Docs & Files scan skipped for ' + mediaSkipsThisPass +
@@ -2614,7 +2642,8 @@ function ghlConversationAttachments_(m, locationId, contactId, ctx) {
   if (Object.prototype.hasOwnProperty.call(cache, cacheKey)) return cache[cacheKey];
   const st = ghlQuoteStats_(cache, m);
   const out = { count: 0, threads: 0, messages: 0, fail: false, code: 0,
-                err: '', sample: '', skipped: false, shapeNote: '' };
+                err: '', sample: '', skipped: false, shapeNote: '',
+                received: 0, names: [] };    // v2.22: customer-sent files ignored + sample file names
   if (!m || !m.API_TOKEN || !locationId || !contactId ||
       m.QUOTE_CONVERSATION_ATTACHMENTS === false) {
     cache[cacheKey] = out;
@@ -2745,8 +2774,17 @@ function ghlConversationAttachments_(m, locationId, contactId, ctx) {
           const key = 'url:' + url.split(/[?#]/)[0];
           if (seen[key]) continue;
           seen[key] = true;
+          // v2.22: a quote is a document the AGENT provided. A file the
+          // customer sent in (inbound: loss runs, driver lists, licenses,
+          // applications — the Docs & Files "Received" folder) is not one.
+          // Unknown direction still counts (older builds omit the field).
+          if (String(msg.direction || '').toLowerCase() === 'inbound' && m.QUOTE_COUNT_RECEIVED !== true) {
+            out.received++;
+            continue;
+          }
           out.count++;
           if (!out.sample) out.sample = url;
+          if (out.names.length < 4) out.names.push(ghlUrlFileName_(url));
         }
       }
       const more = wrapper && typeof wrapper === 'object' && wrapper.nextPage;
@@ -2762,6 +2800,14 @@ function ghlConversationAttachments_(m, locationId, contactId, ctx) {
   st.convThreads += out.threads;
   cache[cacheKey] = out;
   return out;
+}
+
+// v2.22: a readable file name from an attachment URL ("…/Progressive%20Quote.pdf?x=1"
+// -> "Progressive Quote.pdf") for the audit line.
+function ghlUrlFileName_(url) {
+  let base = String(url || '').split(/[?#]/)[0].split('/').pop() || '';
+  try { base = decodeURIComponent(base); } catch (e) { /* keep as is */ }
+  return base.substring(0, 40) || 'file';
 }
 
 /* v2.21: the Docs & Files panel index. The per-contact media query
@@ -3300,7 +3346,10 @@ function ghlQuoteDocumentsForOpportunity_(o, carriers, m, locationId, contactCac
   opportunityFiles.keys.concat(contactFiles.keys).forEach(function (key) { uniqueFiles[key] = true; });
   const fileCount = Object.keys(uniqueFiles).length;
   if (fileCount > 0) {
-    return { documents: fileCount, carrierQuotes: 0, contactRead: contactRead, source: 'custom-field files' };
+    return { documents: fileCount, carrierQuotes: 0, contactRead: contactRead, source: 'custom-field files',
+             detail: Object.keys(uniqueFiles).slice(0, 4).map(function (k) {
+               return ghlUrlFileName_(k.replace(/^(url|file):/, '').split('|')[0]);
+             }).join(', ') };
   }
 
   // 3. linked Documents & Contracts — matched on the ids/names we have. (A
@@ -3309,7 +3358,7 @@ function ghlQuoteDocumentsForOpportunity_(o, carriers, m, locationId, contactCac
   if (quoteDocIndex && !quoteDocIndex.failed) {
     const linkedDocuments = ghlCountLinkedQuoteDocuments_(o, contact, quoteDocIndex);
     if (linkedDocuments > 0) {
-      return { documents: linkedDocuments, carrierQuotes: 0, contactRead: contactRead, source: 'Documents & Contracts' };
+      return { documents: linkedDocuments, carrierQuotes: 0, contactRead: contactRead, source: 'Documents & Contracts', detail: '' };
     }
   }
 
@@ -3330,7 +3379,8 @@ function ghlQuoteDocumentsForOpportunity_(o, carriers, m, locationId, contactCac
     }
     if (!docsCached && docs.shapeNote && !stats.mediaShapeNote) stats.mediaShapeNote = docs.shapeNote;
     if (docs.count > 0) {
-      return { documents: docs.count, carrierQuotes: 0, contactRead: contactRead, source: 'Docs & Files' };
+      return { documents: docs.count, carrierQuotes: 0, contactRead: contactRead, source: 'Docs & Files',
+               detail: (docs.names || []).join(', ') };
     }
   }
 
@@ -3352,7 +3402,14 @@ function ghlQuoteDocumentsForOpportunity_(o, carriers, m, locationId, contactCac
     }
     if (!wasCached && conv.shapeNote && !stats.convShapeNote) stats.convShapeNote = conv.shapeNote;
     if (conv.count > 0) {
-      return { documents: conv.count, carrierQuotes: 0, contactRead: contactRead, source: 'conversation attachments' };
+      return { documents: conv.count, carrierQuotes: 0, contactRead: contactRead, source: 'conversation attachments',
+               detail: (conv.names || []).join(', ') +
+                 (conv.received ? ' (+' + conv.received + ' customer-sent ignored)' : '') };
+    }
+    if (conv.received > 0) {
+      // nothing the agent sent, but the customer sent files in: say so (visible, not counted)
+      return { documents: 0, carrierQuotes: 0, contactRead: contactRead, source: '',
+               detail: conv.received + ' customer-sent file(s) ignored' };
     }
   }
 
@@ -3369,7 +3426,8 @@ function ghlQuoteDocumentsForOpportunity_(o, carriers, m, locationId, contactCac
     documents: 0,
     carrierQuotes: legacyQuotes,
     contactRead: contactRead,
-    source: legacyQuotes > 0 ? 'carrier names (legacy)' : ''
+    source: legacyQuotes > 0 ? 'carrier names (legacy)' : '',
+    detail: ''
   };
 }
 
@@ -3705,6 +3763,37 @@ function ghlCountLinkedQuoteDocuments_(o, contact, index) {
 function ghlMappingStages_(cfg) {
   if (cfg && cfg.stages && cfg.stages.length) return cfg.stages;
   return [(cfg && cfg.stage) || ''];
+}
+
+// v2.22: "created 08-18, stage 09-05, upd 09-29" — the dates that put a lead in
+// the 'worked this month' window, so a lead that only counts because someone
+// re-assigned or touched it (e.g. an agent's leads moved after they left) is
+// visible in the audit line.
+function ghlOppDatesLabel_(o) {
+  // Pure JS and exception-proof: a diagnostics label must never break a run.
+  // (UTC calendar day — a one-day wobble is irrelevant for an audit line.)
+  const pick = function (keys) {
+    for (let i = 0; i < keys.length; i++) {
+      const v = o && o[keys[i]];
+      if (v === undefined || v === null || v === '') continue;
+      const n = /^\d+$/.test(String(v)) ? Number(v) : null;
+      const ms = n !== null ? (n > 2000000000 ? n : n * 1000) : new Date(v).getTime();
+      if (!isNaN(ms)) return new Date(ms).toISOString().substring(5, 10);
+    }
+    return '';
+  };
+  try {
+    const parts = [];
+    const cr = pick(['createdAt', 'created_at', 'dateAdded']);
+    const sg = pick(['lastStageChangeAt', 'last_stage_change_at']);
+    const up = pick(['updatedAt', 'updated_at', 'lastStatusChangeAt', 'last_status_change_at']);
+    if (cr) parts.push('new ' + cr);
+    if (sg) parts.push('stage ' + sg);
+    if (up) parts.push('upd ' + up);
+    return parts.join(', ') || 'no dates';
+  } catch (e) {
+    return 'no dates';
+  }
 }
 
 function ghlOppActiveInMonth_(o, fromIso, toIso) {
@@ -5009,8 +5098,10 @@ function listMomentumStages() {
             : ''));
       } else {
         Logger.log('   conversations: ' + conv.threads + ' thread(s), ' + conv.messages +
-          ' message(s) scanned, ' + conv.count + ' email/SMS attachment(s)' +
-          (conv.sample ? ' — e.g. ' + conv.sample.substring(0, 100) : '') +
+          ' message(s) scanned, ' + conv.count + ' attachment(s) the agent sent' +
+          (conv.received ? ' + ' + conv.received + ' customer-sent (not counted)' : '') +
+          ((conv.names && conv.names.length) ? ' — ' + conv.names.join(' | ').substring(0, 150)
+            : (conv.sample ? ' — e.g. ' + conv.sample.substring(0, 100) : '')) +
           (conv.shapeNote ? ' [unrecognized response: ' + conv.shapeNote + ']' : ''));
       }
       Utilities.sleep(150);

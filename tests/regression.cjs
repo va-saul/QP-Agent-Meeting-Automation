@@ -1120,6 +1120,98 @@ c.GHL_RUN_CACHE=null;
 delete c.UrlFetchApp;
 c.Utilities.sleep=function(){};
 
+// ------------------- v2.22: only files the AGENT sent count as quotes
+// A customer's loss runs / licenses / applications (inbound — the Docs & Files
+// "Received" folder) are not quotes the agent provided. Unknown direction still
+// counts (older builds omit the field). Customer-sent files are reported, not counted.
+c.GHL_RUN_CACHE=null;
+c.ghlGet_=function(m,path,version,params){
+  if(path==='/conversations/search')return R200({conversations:[{id:'cv-'+params.contactId}],total:1});
+  if(path==='/conversations/cv-kd/messages')return R200({messages:{nextPage:false,messages:[
+    {id:'d5',messageType:'TYPE_EMAIL',direction:'outbound',attachments:['https://x.test/Progressive%20Quote.pdf?t=1','https://x.test/Geico.pdf']},
+    {id:'d4',messageType:'TYPE_EMAIL',direction:'inbound',attachments:['https://x.test/loss-runs.pdf','https://x.test/Drivers%20License.jpg']},
+    {id:'d3',messageType:'SMS',direction:'inbound',attachments:['https://x.test/loss-runs.pdf']},   // same file again -> once
+    {id:'d2',messageType:'SMS',attachments:['https://x.test/quote-c.pdf']}                          // direction unknown -> counts
+  ]}});
+  if(path==='/conversations/cv-ki/messages')return R200({messages:{nextPage:false,messages:[
+    {id:'i2',messageType:'TYPE_EMAIL',direction:'inbound',attachments:['https://x.test/app.pdf','https://x.test/coi.pdf']}
+  ]}});
+  if(path.indexOf('/contacts/')===0)return R200({contact:{id:path.split('/')[2],name:'Client',customFields:[]}});
+  if(path==='/medias/files')return R200({files:[]});
+  return R200({});
+};
+const dq=c.ghlQuoteDocumentsForOpportunity_({contactId:'kd'},[],{API_TOKEN:'t'},'loc',{},{});
+assert.equal(dq.documents,3);                                   // 2 sent + 1 unknown direction; the customer's 2 files ignored
+assert.equal(dq.source,'conversation attachments');
+assert.ok(/Progressive Quote\.pdf, Geico\.pdf, quote-c\.pdf/.test(dq.detail)&&/\+2 customer-sent ignored/.test(dq.detail),dq.detail);
+// the escape hatch: QUOTE_COUNT_RECEIVED:true counts everything again
+c.GHL_RUN_CACHE=null;
+assert.equal(c.ghlQuoteDocumentsForOpportunity_({contactId:'kd'},[],{API_TOKEN:'t',QUOTE_COUNT_RECEIVED:true},'loc',{},{}).documents,5);
+// a lead whose only files came from the customer: no quote, and it says so
+c.GHL_RUN_CACHE=null;
+const dqi=c.ghlQuoteDocumentsForOpportunity_({contactId:'ki'},[],{API_TOKEN:'t'},'loc',{},{});
+assert.equal(dqi.documents,0);
+assert.equal(dqi.carrierQuotes,0);
+assert.ok(/2 customer-sent file\(s\) ignored/.test(dqi.detail),dqi.detail);
+assert.equal(vm.runInContext('DEFAULT_CONFIG.MOMENTUM.QUOTE_COUNT_RECEIVED',c),false);
+
+// ... and end to end, through the audit line in the morning email
+vm.runInContext(`getCfg_ = function () { return {
+  AGENTS: [{name:'Daisy May'}],
+  FORMER_AGENTS: [],
+  POINTS: {AUTO:false, PER_OUTBOUND_CALL:1, PER_TALK_MINUTE:4},
+  MOMENTUM: {
+    MODE:'api', API_TOKEN:'t', LOCATION_ID:'dirloc',
+    PIPELINE_MAP: { 'Lead/Ins Quotes': {pipeline:'Insurance Quote Needed', stage:'Follow up', status:'', window:'all'} },
+    MAX_QUOTE_CONTACT_LOOKUPS: 50, STAGE_FETCH_MAX_PAGES: 10
+  } }; };`, c);
+c.GHL_RUN_CACHE=null;
+const dirBase=c.ghlGet_;
+c.ghlGet_=function(m,path,version,params){
+  if(path==='/opportunities/pipelines')return R200({pipelines:[
+    {id:'P1',name:'Insurance Quote Needed',stages:[{id:'S1',name:'Follow up'}]}]});
+  if(path==='/users/')return R200({users:[{id:'u1',name:'Daisy May'}]});
+  if(path==='/proposals/document')return R200({documents:[],total:0});
+  if(path==='/opportunities/search')return R200({opportunities:[
+    {id:'L1',pipelineStageId:'S1',status:'open',assignedTo:'u1',contactId:'kd',name:'Direction Lead',createdAt:'2026-09-05',updatedAt:'2026-09-29T15:00:00Z'},
+    {id:'L2',pipelineStageId:'S1',status:'open',assignedTo:'u1',contactId:'ki',name:'Customer Only Lead',createdAt:'2026-09-06'}
+  ],meta:{total:2}});
+  return dirBase(m,path,version,params);
+};
+const dData={'Daisy May':{cols:{}}};
+const dSum={lines:[],problems:[]};
+c.fetchMomentumApi_('2026-09-01T04:00:00Z',null,dData,dSum);
+assert.equal(dData['Daisy May'].cols['Lead/Ins Quotes'],'2/3');   // 2 leads; 3 quotes the agent sent, 0 of the customer's files
+const dAudit=dSum.lines.filter(l=>/^Lead\/Ins Quotes detail/.test(l))[0]||'';
+assert.ok(/Direction Lead 3 \[conversation attachments\] \{Progressive Quote\.pdf, Geico\.pdf, quote-c\.pdf \(\+2 customer-sent ignored\)\} \(new 09-05, upd 09-29\)/.test(dAudit),dAudit);
+assert.ok(/Customer Only Lead 0 \{2 customer-sent file\(s\) ignored\} \(new 09-06\)/.test(dAudit),dAudit);
+// an empty media library (or one with no contact files) says what that means
+assert.ok(dSum.lines.some(l=>/NOTE — no media-storage file belongs to a contact/.test(l)&&/Internal\) are not exposed/.test(l)),
+  'the media note explains that hand-uploaded Docs & Files cannot be read');
+
+// ------------------- v2.22: the listMomentumStages toolbox dump (what gets pasted back
+// to the assistant) shows the sent/received split and never throws on it
+const tbLogs=[];
+c.Logger={log:function(x){tbLogs.push(String(x));}};
+vm.runInContext(`getCfg_ = function () { return {
+  AGENTS: [{name:'Daisy May'}], FORMER_AGENTS: [],
+  MOMENTUM: { MODE:'api', API_TOKEN:'t', LOCATION_ID:'dirloc', API_BASE:'https://x.test',
+    PIPELINE_MAP: { 'Lead/Ins Quotes': {pipeline:'Insurance Quote Needed', stage:'Follow up', status:'', window:'all'} },
+    MAX_QUOTE_CONTACT_LOOKUPS: 50 } }; };`, c);
+c.GHL_RUN_CACHE=null;
+const tbBase=c.ghlGet_;
+c.ghlGet_=function(m,path,version,params){
+  if(path==='/opportunities/pipelines')return R200({pipelines:[
+    {id:'P1',name:'Insurance Quote Needed',stages:[{id:'S1',name:'Follow up'}]}]});
+  if(path==='/opportunities/search')return R200({opportunities:[
+    {id:'L1',pipelineStageId:'S1',status:'open',assignedTo:'u1',contactId:'kd',name:'Direction Lead'}],meta:{total:1}});
+  if(path==='/users/')return R200({users:[{id:'u1',name:'Daisy May'}]});
+  return tbBase(m,path,version,params);
+};
+c.listMomentumStages();
+const tbConv=tbLogs.filter(l=>/^ {3}conversations: /.test(l))[0]||'';
+assert.ok(/3 attachment\(s\) the agent sent \+ 2 customer-sent \(not counted\) — Progressive Quote\.pdf \| Geico\.pdf \| quote-c\.pdf/.test(tbConv),tbConv);
+
 // --------------------------------------------------------------------- parity
 assert.equal(fs.readFileSync('Code.gs','utf8'),fs.readFileSync('Code.gs.js','utf8'));
 console.log('Regression checks passed: totals, dates, file dedup, comma-separated multi-file ' +
@@ -1137,4 +1229,6 @@ console.log('Regression checks passed: totals, dates, file dedup, comma-separate
   'leads-count-always semantics, multi-stage Term Sheets (Follow up + Dead, ' +
   'worked-this-month), Documents version fallback + honest failures, former agents ' +
   '(getCfg_ strip, doc row removal + Total row, save-time cleanup, CRM deals skipped + labelled, ' +
-  'unreadable-owner rule), per-lead quote audit line, CRM 429/5xx retry, deliverable parity.');
+  'unreadable-owner rule), per-lead quote audit line (names + dates), CRM 429/5xx retry, ' +
+  'quotes = files the agent SENT (customer-sent ignored + reported, switchable), media-storage ' +
+  'note, toolbox dump, deliverable parity.');
