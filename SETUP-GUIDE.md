@@ -217,7 +217,7 @@ Month rollover (October 1st, etc.) is automatic: production month changes and th
 
 - **Can I run it manually?** Yes — dashboard 📄 tab. Refreshes today's doc; never duplicates.
 - **New agent joins?** Add them in Settings (name + extension) and add their row in the doc's table.
-- **An agent leaves?** Settings → Agents → **Former agents** → type the name → Save, then click ▶ Run now (📄 tab) for today's date. Their row is removed from the doc and the Total row recalculates. (Don't just delete them from the agents list — the doc row would stay.) If they come back, remove the name from Former agents and add them under Agents again.
+- **An agent leaves?** Settings → Agents → **Former agents** → type the name → Save. The next meeting-doc run removes their row from the new doc and the Total row recalculates. (Don't just delete them from the agents list — the doc row would stay.) ⚠️ ▶ Run now on a date whose doc already exists refreshes that doc *in place* — it would overwrite numbers you corrected by hand, so only use it on a doc you are happy to have rebuilt. If they come back, remove the name from Former agents and add them under Agents again.
 - **Meeting skipped on a holiday?** Nothing happens; the next run copies the most recent previous doc, so the chain never breaks.
 - **The "Total" row?** Left blank like today — say the word and I'll add auto-summing.
 - **Logs?** Apps Script → **Executions**.
