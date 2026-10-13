@@ -892,8 +892,8 @@ const same=(a,b,msg)=>assert.equal(JSON.stringify(a),JSON.stringify(b),msg);
 // Mark Brown and Todd Parker left. Saved Settings REPLACE the default agent
 // list wholesale, so a saved copy that still lists them must not bring them back.
 const defNames=JSON.parse(vm.runInContext('JSON.stringify(DEFAULT_CONFIG.AGENTS.map(a=>a.name))',c));
-same(defNames,['Daisy May','Ella Shaw','Macy Norman','Matthew Rademaker','Mitch Kean','Mason Morris']);
-same(JSON.parse(vm.runInContext('JSON.stringify(DEFAULT_CONFIG.FORMER_AGENTS)',c)),['Mark Brown','Todd Parker']);
+same(defNames,['Daisy May','Ella Shaw','Matthew Rademaker','Mitch Kean','Mason Morris']);   // v2.23: Macy left
+same(JSON.parse(vm.runInContext('JSON.stringify(DEFAULT_CONFIG.FORMER_AGENTS)',c)),['Mark Brown','Todd Parker','Macy Norman']);
 
 c.PropertiesService = { getScriptProperties: () => ({ getProperty: () => JSON.stringify({
   AGENTS: [{name:'Daisy May',ghlUserId:'d1'},{name:'Mark Brown',ghlUserId:'m1'},{name:'  todd   PARKER '},{name:'Mason Morris'}],
@@ -901,14 +901,17 @@ c.PropertiesService = { getScriptProperties: () => ({ getProperty: () => JSON.st
 }) }) };
 const fa=realGetCfg_();   // REAL getCfg_ over a saved copy that still lists both
 same(fa.AGENTS.map(a=>a.name),['Daisy May','Mason Morris']);        // stripped at load
-same(fa.FORMER_AGENTS,['Mark Brown','Todd Parker']);                // default list applies to old saved copies
+same(fa.FORMER_AGENTS,['Mark Brown','Todd Parker','Macy Norman']);  // default list applies to old saved copies
 same(Object.keys(fa.BONUS.REVIEWS.google),['Daisy May']);           // review counts cleaned too
 same(Object.keys(fa.BONUS.REVIEWS.trustpilot),[]);
-// clearing the list in Settings is respected (someone who came back)
+// v2.23: a saved copy made BEFORE Macy left (Former agents = Mark, Todd only)
+// must not bring her back — the built-in list is unioned in; extra saved names stay.
 c.PropertiesService = { getScriptProperties: () => ({ getProperty: () => JSON.stringify({
-  AGENTS: [{name:'Daisy May'},{name:'Mark Brown'}], FORMER_AGENTS: []
+  AGENTS: [{name:'Daisy May'},{name:'Macy Norman'},{name:'Mark Brown'}], FORMER_AGENTS: ['Mark Brown','Todd Parker','Jane Doe']
 }) }) };
-same(realGetCfg_().AGENTS.map(a=>a.name),['Daisy May','Mark Brown']);
+const faOld=realGetCfg_();
+same(faOld.AGENTS.map(a=>a.name),['Daisy May']);
+same(faOld.FORMER_AGENTS,['Mark Brown','Todd Parker','Jane Doe','Macy Norman']);
 // with NO saved settings at all the seed is already clean
 c.PropertiesService = { getScriptProperties: () => ({ getProperty: () => null }) };
 same(realGetCfg_().AGENTS.map(a=>a.name),defNames);
@@ -982,7 +985,7 @@ c.CacheService = { getScriptCache: () => ({ get:()=>null, put:()=>{}, remove:()=
 const svRes=c.apiSaveSettings({ AGENTS:[{name:'Daisy May'},{name:'Mark Brown'}], FORMER_AGENTS:'Mark Brown, Todd Parker' });
 const svCfg=JSON.parse(savedProps[vm.runInContext('CONFIG_KEY',c)]);
 same(svCfg.AGENTS.map(a=>a.name),['Daisy May']);
-same(svCfg.FORMER_AGENTS,['Mark Brown','Todd Parker']);
+same(svCfg.FORMER_AGENTS,['Mark Brown','Todd Parker','Macy Norman']);
 assert.ok(JSON.stringify(svRes).indexOf('Mark Brown is listed under Former agents')>-1);
 delete c.PropertiesService; delete c.CacheService;
 
@@ -1232,3 +1235,66 @@ console.log('Regression checks passed: totals, dates, file dedup, comma-separate
   'unreadable-owner rule), per-lead quote audit line (names + dates), CRM 429/5xx retry, ' +
   'quotes = files the agent SENT (customer-sent ignored + reported, switchable), media-storage ' +
   'note, toolbox dump, deliverable parity.');
+
+
+// ===================================================== v2.23: FIRST LOAD nicknames + reporting
+// "Matt" in the sheet is Matthew Rademaker; "Mark" rows belong to a former agent;
+// unknown names and unreadable dates are reported instead of silently dropped.
+c.Utilities.formatDate = function (d, tz, fmt) {
+  const p = (n) => String(n).padStart(2, '0');
+  if (fmt === 'yyyy-MM-dd') return d.getFullYear() + '-' + p(d.getMonth() + 1) + '-' + p(d.getDate());
+  if (fmt === 'yyyy-MM') return d.getFullYear() + '-' + p(d.getMonth() + 1);
+  if (fmt === 'yyyy') return String(d.getFullYear());
+  if (fmt === 'M/d/yyyy') return (d.getMonth() + 1) + '/' + d.getDate() + '/' + d.getFullYear();
+  return String(d);
+};
+const flAgents={'Daisy May':{},'Matthew Rademaker':{},'Mitch Kean':{}};
+const flAl=c.flAliasMap_({'Matt':'Matthew Rademaker','Nobody':'Zed Zed'},flAgents);
+same(flAl,{matt:'Matthew Rademaker'});
+same(c.flAliasMap_('Matt = Matthew, MK -> Mitch Kean',flAgents),{matt:'Matthew Rademaker',mk:'Mitch Kean'});
+assert.equal(c.flMatchesAgent_('Matt','Matthew Rademaker',flAl),true);
+assert.equal(c.flMatchesAgent_('Matt R','Matthew Rademaker',flAl),true);
+assert.equal(c.flMatchesAgent_('Matt','Mitch Kean',flAl),false);
+assert.equal(c.flMatchesAgent_('Matt','Matthew Rademaker'),false);          // no aliases -> old behaviour
+assert.equal(c.flMatchesAgent_('Mattie','Matthew Rademaker',flAl),false);
+const flFormer=c.formerAgentSet_({FORMER_AGENTS:['Mark Brown','Macy Norman']});
+same(c.flResolveAgent_('Matt',flAgents,flAl,flFormer),{name:'Matthew Rademaker',alias:'matt'});
+same(c.flResolveAgent_('Matthew',flAgents,flAl,flFormer),{name:'Matthew Rademaker'});
+same(c.flResolveAgent_('Mark',flAgents,flAl,flFormer),{name:'Mark Brown',former:true});
+assert.equal(c.flResolveAgent_('Bob',flAgents,flAl,flFormer),null);
+assert.equal(c.flDateKey_('9/30 $795 ETF'),new Date().getFullYear()+'-09-30');  // date inside text
+assert.equal(c.flDateKey_('$795 ETF'),'');
+assert.equal(c.flDateUnreadable_('$795 ETF'),true);
+assert.equal(c.flDateUnreadable_(''),false);
+assert.equal(c.flDateUnreadable_('N/A'),false);
+
+vm.runInContext(`getCfg_ = function () { return {
+  AGENTS: [{name:'Daisy May'},{name:'Matthew Rademaker'},{name:'Mitch Kean'}],
+  FORMER_AGENTS: ['Mark Brown','Todd Parker','Macy Norman'],
+  FIRST_LOAD_SHEET: {ENABLED:true, SPREADSHEET_ID:'x', TAB_NAME:'CLIENTS', NAME_ALIASES:{'Matt':'Matthew Rademaker'}} }; };`, c);
+const flRows=[
+  ['CLIENT','I&E SPECIALIST','FIRST LOAD FACTORED'],
+  ['Acme','Matt',new Date(2026,9,3)],
+  ['Beta','Matt R',new Date(2026,9,7)],
+  ['Gamma','Matthew Rademaker','$795 ETF'],
+  ['Delta','Mark',new Date(2026,9,5)],
+  ['Eps','Daisy',new Date(2026,8,30)],
+  ['Zeta','Bobby',new Date(2026,9,9)],
+  ['Eta','Mitch','10/8 paid'],
+  ['Theta','Daisy','']
+];
+c.SpreadsheetApp={openById:()=>({getSheetByName:()=>({getDataRange:()=>({getValues:()=>flRows}),getSheetName:()=>'CLIENTS'}),getSheets:()=>[]})};
+const flData={'Daisy May':{},'Matthew Rademaker':{},'Mitch Kean':{}};
+const flSum={lines:[],problems:[]};
+c.fetchFirstLoadSheet_(flData,flSum,'2026-10-01','2026-10-13');
+assert.equal(flData['Matthew Rademaker'].firstLoad,2);      // Matt + Matt R
+assert.equal(flData['Mitch Kean'].firstLoad,1);             // date read out of "10/8 paid"
+assert.equal(flData['Daisy May'].firstLoad,0);
+assert.ok(/Matthew 2, Mitch 1/.test(flSum.lines[0]),flSum.lines[0]);
+assert.ok(/nicknames read: "matt" = Matthew Rademaker/.test(flSum.lines[0]));
+assert.ok(flSum.lines.some(l=>/Mark Brown x1 \(former agent\)/.test(l)),flSum.lines.join('\n'));
+assert.ok(flSum.problems.some(p=>/"Bobby" x1/.test(p)),flSum.problems.join('\n'));
+assert.ok(flSum.problems.some(p=>/Matthew "\$795 ETF"/.test(p)),flSum.problems.join('\n'));
+assert.ok(!flSum.problems.some(p=>/Mark/.test(p)));         // former agent is NOT a needs-attention item
+delete c.SpreadsheetApp;
+console.log('v2.23 checks passed: Macy former + union with saved copies, First Load nicknames (Matt = Matthew Rademaker), former-agent rows, unknown names + unreadable dates reported, dates inside text.');

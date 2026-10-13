@@ -1,3 +1,13 @@
+// v2.23 — Macy Norman left: added to FORMER_AGENTS. The built-in former list
+//            is now always UNIONED with the saved Settings copy (an older save
+//            that only knew Mark + Todd no longer brings Macy back). FIRST
+//            LOAD: the sheet's agent column may use nicknames — new setting
+//            FIRST_LOAD_SHEET.NAME_ALIASES ("Matt" = Matthew Rademaker, edit in
+//            Dashboard -> Settings -> First Load Factored -> Name aliases);
+//            rows that belong to a former agent are reported as such, and the
+//            morning email lists names that match nobody and date cells that
+//            cannot be read (e.g. "$795 ETF") instead of silently dropping
+//            them. A date typed inside text ("9/30 $795") is still picked up.
 // v2.22 — FORMER AGENTS (Mark Brown, Todd Parker left). New setting
 //            FORMER_AGENTS (Dashboard -> Settings -> Agents -> "Former agents"):
 //            those names are stripped from AGENTS on every load (a saved
@@ -458,19 +468,20 @@ const DEFAULT_CONFIG = {
   AGENTS: [
     { name: 'Daisy May',         rcExtension: '', ghlUserId: '' },
     { name: 'Ella Shaw',         rcExtension: '', ghlUserId: '' },
-    { name: 'Macy Norman',       rcExtension: '', ghlUserId: '' },
     { name: 'Matthew Rademaker', rcExtension: '', ghlUserId: '' },
     { name: 'Mitch Kean',        rcExtension: '', ghlUserId: '' },
     { name: 'Mason Morris',      rcExtension: '', ghlUserId: '' }
   ],
 
-  // v2.22 — agents who LEFT the company (Mark Brown, Todd Parker). Whatever
-  // an older saved Settings copy still lists under AGENTS, these names are
-  // stripped on every load, so they vanish from the meeting doc (their table
-  // rows are removed), the bonus table, the review tracker and the Dashboard.
-  // Their CRM deals are skipped and listed in the morning email as "former
-  // agent". Edit in Dashboard -> Settings -> Agents -> "Former agents".
-  FORMER_AGENTS: ['Mark Brown', 'Todd Parker'],
+  // v2.22 — agents who LEFT the company (Mark Brown, Todd Parker; v2.23 Macy
+  // Norman). Whatever an older saved Settings copy still lists under AGENTS,
+  // these names are stripped on every load, so they vanish from the meeting
+  // doc (their table rows are removed), the bonus table, the review tracker
+  // and the Dashboard. Their CRM deals are skipped and listed in the morning
+  // email as "former agent". More names can be added in Dashboard -> Settings
+  // -> Agents -> "Former agents"; the names below ALWAYS apply (v2.23) — if
+  // one of them ever comes back, remove the name from this list.
+  FORMER_AGENTS: ['Mark Brown', 'Todd Parker', 'Macy Norman'],
 
   // ---- RingCentral (calls + handle time) — guide Part B ----
   RINGCENTRAL: {
@@ -501,7 +512,11 @@ const DEFAULT_CONFIG = {
     SPREADSHEET_ID: '',             // full URL also accepted (auto-cleaned)
     TAB_NAME: 'Sheet1',
     AGENT_COLUMN: 'A',
-    VALUE_COLUMN: 'B'
+    VALUE_COLUMN: 'B',
+    // v2.23 — nicknames used in the sheet's agent column -> agent name as in
+    // AGENTS. "Matt" (and "Matt R", "Matt (TL)") count for Matthew Rademaker.
+    // Edit in Dashboard -> Settings -> First Load Factored -> "Name aliases".
+    NAME_ALIASES: { 'Matt': 'Matthew Rademaker' }
     // If an agent appears more than once, the LAST row wins.
   },
 
@@ -654,7 +669,9 @@ function getCfg_() {
   // table, the review tracker or the Dashboard — even when an older saved
   // Settings copy (which replaces the default AGENTS list wholesale) still
   // lists them.
-  cfg.FORMER_AGENTS = normalizeNameList_(cfg.FORMER_AGENTS);
+  // v2.23: the built-in list is always unioned in — a saved copy made before
+  // someone left would otherwise bring them back.
+  cfg.FORMER_AGENTS = normalizeNameList_(normalizeNameList_(cfg.FORMER_AGENTS).concat(DEFAULT_CONFIG.FORMER_AGENTS || []));
   const former = formerAgentSet_(cfg);
   if (cfg.FORMER_AGENTS.length) {
     if (Array.isArray(cfg.AGENTS)) {
@@ -1665,6 +1682,9 @@ function fetchFirstLoadSheet_(data, summary, fromYmd, toYmd) {
     }
 
     // ---- find the agent column: the one containing the most agent names ---
+    // v2.23: nicknames (NAME_ALIASES) and former agents count as hits too.
+    const aliases = flAliasMap_(cfg.NAME_ALIASES, data);
+    const former = formerAgentSet_(CONFIG);
     let agentCol = -1, agentColHits = 0;
     for (let c = 0; c < values[0].length; c++) {
       if (c === flCol) continue;                     // the date column is not the agent column
@@ -1672,9 +1692,7 @@ function fetchFirstLoadSheet_(data, summary, fromYmd, toYmd) {
       for (let r = headerRow + 1; r < values.length; r++) {
         const cell = values[r][c];
         if (cell === '' || cell === null) continue;
-        for (const name in data) {
-          if (flMatchesAgent_(cell, name)) { hits++; break; }
-        }
+        if (flResolveAgent_(cell, data, aliases, former)) hits++;
       }
       if (hits > agentColHits) { agentColHits = hits; agentCol = c; }
     }
@@ -1696,25 +1714,65 @@ function fetchFirstLoadSheet_(data, summary, fromYmd, toYmd) {
     const to = toYmd || Utilities.formatDate(new Date(), TZ, 'yyyy-MM-dd');
     for (const name in data) data[name].firstLoad = 0;
     let counted = 0, rowsWithAgent = 0;
+    const formerHits = {};        // v2.23: rows of agents who left (not counted)
+    const unknownHits = {};       // v2.23: rows whose agent matches nobody (dated in the window)
+    const badDates = [];          // v2.23: matched rows whose date cell is not a date
+    const aliasHits = {};         // v2.23: nickname -> agent, for the audit line
     for (let r = headerRow + 1; r < values.length; r++) {
       const cell = values[r][agentCol];
-      for (const name in data) {
-        if (!flMatchesAgent_(cell, name)) continue;
-        rowsWithAgent++;
-        const key = flDateKey_(values[r][flCol]);
-        if (key && key >= from && key <= to) { data[name].firstLoad++; counted++; }
-        break;                                      // one row belongs to one agent
+      if (cell === '' || cell === null || cell === undefined) continue;
+      const hit = flResolveAgent_(cell, data, aliases, former);
+      const dateCell = values[r][flCol];
+      const key = flDateKey_(dateCell);
+      const inWindow = key && key >= from && key <= to;
+      if (!hit) {
+        if (inWindow) {
+          const label = String(cell).replace(/\s+/g, ' ').trim();
+          unknownHits[label] = (unknownHits[label] || 0) + 1;
+        }
+        continue;
+      }
+      if (hit.former) {
+        if (inWindow) formerHits[hit.name] = (formerHits[hit.name] || 0) + 1;
+        continue;
+      }
+      rowsWithAgent++;                              // one row belongs to one agent
+      if (hit.alias) aliasHits[hit.alias] = hit.name;
+      if (inWindow) { data[hit.name].firstLoad++; counted++; }
+      else if (!key && flDateUnreadable_(dateCell)) {
+        badDates.push(hit.name.split(' ')[0] + ' "' + String(dateCell).replace(/\s+/g, ' ').trim().substring(0, 40) + '"');
       }
     }
     const flParts = [];
     for (const name in data) {
       if (data[name].firstLoad) flParts.push(name.split(' ')[0] + ' ' + data[name].firstLoad);
     }
+    const aliasNote = Object.keys(aliasHits).map(function (a) { return '"' + a + '" = ' + aliasHits[a]; });
     summary.lines.push('First Load Factored: ' + counted + ' first load(s) factored ' + from + ' to ' + to +
       (flParts.length ? ' — ' + flParts.join(', ') : ' — no agents matched any rows') +
       ' (agent column: "' + String(values[headerRow][agentCol] || colIndexToLetter_(agentCol)) +
       '", date column: "' + String(values[headerRow][flCol] || 'First Load') + '", ' +
-      rowsWithAgent + ' client rows have an agent).');
+      rowsWithAgent + ' client rows have an agent' +
+      (aliasNote.length ? '; nicknames read: ' + aliasNote.join(', ') : '') + ').');
+    const formerNames = Object.keys(formerHits);
+    if (formerNames.length) {
+      summary.lines.push('First Load: ' + formerNames.map(function (n) { return n + ' x' + formerHits[n]; }).join(', ') +
+        ' (former agent) — not counted.');
+    }
+    const unknownNames = Object.keys(unknownHits);
+    if (unknownNames.length) {
+      let total = 0;
+      unknownNames.forEach(function (n) { total += unknownHits[n]; });
+      summary.problems.push('First Load: ' + total + ' first load(s) in ' + from + ' to ' + to +
+        ' have an agent name that matches none of your agents: ' +
+        unknownNames.map(function (n) { return '"' + n + '" x' + unknownHits[n]; }).join(', ') +
+        ' — use the agent\u2019s name as in Settings (e.g. "Matthew" or "Matthew Rademaker"), or add a nickname under' +
+        ' Settings -> First Load Factored -> Name aliases (e.g. Matt = Matthew Rademaker).');
+    }
+    if (badDates.length) {
+      summary.problems.push('First Load: the date could not be read for ' + badDates.join(', ') +
+        ' — type it as a date (e.g. ' + Utilities.formatDate(new Date(), TZ, 'M/d/yyyy') + ').');
+    }
   } catch (e) {
     summary.problems.push('First Load sheet failed: ' + e);
   }
@@ -1722,24 +1780,104 @@ function fetchFirstLoadSheet_(data, summary, fromYmd, toYmd) {
 
 // Does this sheet cell belong to this agent? "Daisy", "Daisy May" and
 // "Daisy May (Team Lead)" all match agent "Daisy May".
-function flMatchesAgent_(cell, agentName) {
+// v2.23: `aliases` (normalized nickname -> agent name, see flAliasMap_) lets
+// "Matt" / "Matt R" / "Matt (TL)" match "Matthew Rademaker".
+function flMatchesAgent_(cell, agentName, aliases) {
   const c = normalizeName_(String(cell || ''));
   if (!c) return false;
   const a = normalizeName_(agentName);
   if (c === a) return true;
   if (c.indexOf(a + ' ') === 0) return true;        // cell: "Daisy May (TL)"
   if (a.indexOf(c + ' ') === 0) return true;        // cell: "Daisy"
-  return false;
+  return !!flAliasFor_(c, aliases, a);
+}
+
+// v2.23: NAME_ALIASES ({ 'Matt': 'Matthew Rademaker' } or "Matt = Matthew
+// Rademaker, Mo = Mohammed X") -> { 'matt': 'Matthew Rademaker' } using the
+// agent names exactly as they appear in `data` (aliases pointing at nobody
+// are dropped; the target itself may be a first name, "Matt = Matthew").
+function flAliasMap_(raw, data) {
+  const out = {};
+  let pairs = [];
+  if (raw && typeof raw === 'object' && !Array.isArray(raw)) {
+    pairs = Object.keys(raw).map(function (k) { return [k, raw[k]]; });
+  } else if (typeof raw === 'string') {
+    raw.split(/[,;\n]+/).forEach(function (part) {
+      const m = part.split(/=|->|:/);
+      if (m.length >= 2) pairs.push([m[0], m.slice(1).join('=')]);
+    });
+  }
+  pairs.forEach(function (pr) {
+    const nick = normalizeName_(String(pr[0] || ''));
+    const target = String(pr[1] === null || pr[1] === undefined ? '' : pr[1]).replace(/\s+/g, ' ').trim();
+    if (!nick || !target) return;
+    for (const name in (data || {})) {
+      if (flMatchesAgent_(target, name)) { out[nick] = name; return; }
+    }
+  });
+  return out;
+}
+
+// v2.23: the agent name a normalized cell maps to through an alias ('' if
+// none). With `onlyAgent` set, only an alias pointing at that agent counts.
+function flAliasFor_(c, aliases, onlyAgent) {
+  if (!aliases) return '';
+  for (const nick in aliases) {
+    if (c === nick || c.indexOf(nick + ' ') === 0 || c.indexOf(nick + '(') === 0) {
+      if (onlyAgent && normalizeName_(aliases[nick]) !== onlyAgent) continue;
+      return aliases[nick];
+    }
+  }
+  return '';
+}
+
+// v2.23: which agent does a sheet cell belong to?
+//   { name }                  -> an active agent (via full name, first name or alias)
+//   { name, alias }           -> matched through a nickname
+//   { name, former: true }    -> an agent who left (FORMER_AGENTS)
+//   null                      -> nobody
+function flResolveAgent_(cell, data, aliases, former) {
+  const c = normalizeName_(String(cell || ''));
+  if (!c) return null;
+  for (const name in data) {
+    if (flMatchesAgent_(cell, name, aliases)) {
+      const a = normalizeName_(name);
+      const viaAlias = !(c === a || c.indexOf(a + ' ') === 0 || a.indexOf(c + ' ') === 0);
+      return viaAlias ? { name: name, alias: c.split(' ')[0] } : { name: name };
+    }
+  }
+  for (const k in (former || {})) {
+    if (c === k || c.indexOf(k + ' ') === 0 || c.indexOf(k + '(') === 0 || k.indexOf(c + ' ') === 0) {
+      return { name: k.replace(/\b\w/g, function (ch) { return ch.toUpperCase(); }), former: true };
+    }
+  }
+  return null;
 }
 
 // A sheet cell -> 'yyyy-MM-dd' (empty string when it is not a date)
 function flDateKey_(v) {
-  if (v instanceof Date) return Utilities.formatDate(v, TZ, 'yyyy-MM-dd');
+  if (v instanceof Date) return isNaN(v.getTime()) ? '' : Utilities.formatDate(v, TZ, 'yyyy-MM-dd');
   const s = String(v || '').trim();
   if (!s || /^(n\/?a|no|none|-|tbd)$/i.test(s)) return '';
-  const d = new Date(s);
-  if (isNaN(d.getTime())) return '';
+  let d = new Date(s);
+  if (isNaN(d.getTime())) {
+    // v2.23: a date typed inside text ("9/30 $795 ETF", "paid 10/2/26")
+    const m = s.match(/(\d{1,2})[\/\-.](\d{1,2})(?:[\/\-.](\d{2,4}))?/);
+    if (!m) return '';
+    let y = m[3] ? Number(m[3]) : Number(Utilities.formatDate(new Date(), TZ, 'yyyy'));
+    if (y < 100) y += 2000;
+    d = new Date(y, Number(m[1]) - 1, Number(m[2]));
+    if (isNaN(d.getTime()) || d.getMonth() !== Number(m[1]) - 1) return '';
+  }
   return Utilities.formatDate(d, TZ, 'yyyy-MM-dd');
+}
+
+// v2.23: the cell holds something, but not a date we can read
+function flDateUnreadable_(v) {
+  if (v instanceof Date) return isNaN(v.getTime());
+  const s = String(v === null || v === undefined ? '' : v).trim();
+  if (!s || /^(n\/?a|no|none|-|tbd)$/i.test(s)) return false;
+  return !flDateKey_(v);
 }
 
 // 0-based column index -> letter (A, B, ... AA)
@@ -4654,7 +4792,7 @@ function apiSaveSettings(newCfg) {
     // v2.22: Former agents — tidy the list, and never keep one of them as an
     // active agent (a name in both lists means "they left").
     if (newCfg.FORMER_AGENTS !== undefined) {
-      newCfg.FORMER_AGENTS = normalizeNameList_(newCfg.FORMER_AGENTS);
+      newCfg.FORMER_AGENTS = normalizeNameList_(normalizeNameList_(newCfg.FORMER_AGENTS).concat(DEFAULT_CONFIG.FORMER_AGENTS || []));
       const formerNow = formerAgentSet_(newCfg);
       if (Array.isArray(newCfg.AGENTS) && newCfg.FORMER_AGENTS.length) {
         const keptAgents = [];

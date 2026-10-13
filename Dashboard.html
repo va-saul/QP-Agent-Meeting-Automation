@@ -265,6 +265,8 @@
           <div class="field"><label>Tab name</label><input type="text" id="s_flTab"></div>
           <div class="field"><label>Agent column</label><input type="text" id="s_flAgentCol" maxlength="3"></div>
           <div class="field"><label>Value column</label><input type="text" id="s_flValCol" maxlength="3"></div>
+          <div class="field" style="grid-column:1/-1"><label>Name aliases (nickname = agent, comma-separated)</label>
+            <input type="text" id="s_flAliases" placeholder="e.g. Matt = Matthew Rademaker"></div>
         </div>
       </div>
 
@@ -754,10 +756,10 @@ function exportCsv() {
 }
 
 /* =============================== settings =============================== */
-// Mark Brown and Todd Parker left. The real list lives in Settings -> Agents ->
-// "Former agents" (saved with the other settings); this seed only applies while
-// an older Code.gs that does not send FORMER_AGENTS is still deployed.
-var FORMER_FALLBACK = ['Mark Brown', 'Todd Parker'];
+// Mark Brown, Todd Parker and Macy Norman left. The real list lives in Settings
+// -> Agents -> "Former agents" (saved with the other settings); this seed only
+// applies while an older Code.gs that does not send FORMER_AGENTS is still deployed.
+var FORMER_FALLBACK = ['Mark Brown', 'Todd Parker', 'Macy Norman'];
 
 function normName(n) { return String(n || '').replace(/\s+/g, ' ').trim().toLowerCase(); }
 function parseNames(text) {
@@ -767,6 +769,21 @@ function parseNames(text) {
     if (!s || seen[normName(s)]) return;
     seen[normName(s)] = true;
     out.push(s);
+  });
+  return out;
+}
+// v2.23: First Load nicknames — "Matt = Matthew Rademaker, MK = Mitch Kean"
+function aliasesToText(obj) {
+  if (!obj || typeof obj !== 'object') return '';
+  return Object.keys(obj).map(function (k) { return k + ' = ' + obj[k]; }).join(', ');
+}
+function parseAliases(text) {
+  var out = {};
+  String(text || '').split(/[,;\n]+/).forEach(function (part) {
+    var m = part.split(/=|->|:/);
+    if (m.length < 2) return;
+    var nick = m[0].replace(/\s+/g, ' ').trim(), full = m.slice(1).join('=').replace(/\s+/g, ' ').trim();
+    if (nick && full) out[nick] = full;
   });
   return out;
 }
@@ -812,6 +829,7 @@ function fillSettingsForm() {
   el('s_flTab').value = c.FIRST_LOAD_SHEET.TAB_NAME || '';
   el('s_flAgentCol').value = c.FIRST_LOAD_SHEET.AGENT_COLUMN || 'A';
   el('s_flValCol').value = c.FIRST_LOAD_SHEET.VALUE_COLUMN || 'B';
+  el('s_flAliases').value = aliasesToText(c.FIRST_LOAD_SHEET.NAME_ALIASES);
   el('s_momMode').value = c.MOMENTUM.MODE || 'off';
   el('s_momBase').value = c.MOMENTUM.API_BASE || '';
   setPw('s_momToken', c.MOMENTUM.API_TOKEN);
@@ -1027,7 +1045,8 @@ function collectSettings() {
       SPREADSHEET_ID: el('s_flSs').value.trim(),
       TAB_NAME: el('s_flTab').value.trim(),
       AGENT_COLUMN: el('s_flAgentCol').value.trim().toUpperCase() || 'A',
-      VALUE_COLUMN: el('s_flValCol').value.trim().toUpperCase() || 'B'
+      VALUE_COLUMN: el('s_flValCol').value.trim().toUpperCase() || 'B',
+      NAME_ALIASES: parseAliases(el('s_flAliases').value)
     },
     MOMENTUM: {
       MODE: el('s_momMode').value,
