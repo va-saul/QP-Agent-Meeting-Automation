@@ -636,7 +636,8 @@ c.PropertiesService = {
 };
 const mig = realGetCfg_();
 assert.equal(mig.MOMENTUM.PIPELINE_MAP['Term Sheets'].window,'active');   // v2.19: worked-this-month
-assert.equal(JSON.stringify(mig.MOMENTUM.PIPELINE_MAP['Term Sheets'].stages),JSON.stringify(['Follow up','Dead'])); // died-after-work counts
+assert.equal(JSON.stringify(mig.MOMENTUM.PIPELINE_MAP['Term Sheets'].stages),JSON.stringify(['Follow up'])); // v2.24: Follow up only (Dead dropped)
+assert.equal(mig.MOMENTUM.PIPELINE_MAP['Term Sheets'].graceDays,1);         // v2.24: CRM report opens the day before the 1st
 assert.equal(mig.MOMENTUM.PIPELINE_MAP['Lead/Ins Quotes'].window,'active'); // v2.18: worked-this-month
 assert.equal(mig.MOMENTUM.PIPELINE_MAP['Policies Bound'].window,'month');   // won-this-month stays
 assert.equal(mig.MOMENTUM.PIPELINE_MAP['Premium Written'].window,'month');
@@ -1245,6 +1246,7 @@ c.Utilities.formatDate = function (d, tz, fmt) {
   if (fmt === 'yyyy-MM-dd') return d.getFullYear() + '-' + p(d.getMonth() + 1) + '-' + p(d.getDate());
   if (fmt === 'yyyy-MM') return d.getFullYear() + '-' + p(d.getMonth() + 1);
   if (fmt === 'yyyy') return String(d.getFullYear());
+  if (fmt === 'M') return String(d.getMonth() + 1);
   if (fmt === 'M/d/yyyy') return (d.getMonth() + 1) + '/' + d.getDate() + '/' + d.getFullYear();
   return String(d);
 };
@@ -1294,7 +1296,76 @@ assert.ok(/Matthew 2, Mitch 1/.test(flSum.lines[0]),flSum.lines[0]);
 assert.ok(/nicknames read: "matt" = Matthew Rademaker/.test(flSum.lines[0]));
 assert.ok(flSum.lines.some(l=>/Mark Brown x1 \(former agent\)/.test(l)),flSum.lines.join('\n'));
 assert.ok(flSum.problems.some(p=>/"Bobby" x1/.test(p)),flSum.problems.join('\n'));
-assert.ok(flSum.problems.some(p=>/Matthew "\$795 ETF"/.test(p)),flSum.problems.join('\n'));
+assert.ok(flSum.lines.some(l=>/not a date — Matthew "\$795 ETF"/.test(l)),flSum.lines.join('\n'));   // v2.24: info, not NEEDS ATTENTION
+assert.ok(!flSum.problems.some(p=>/\$795/.test(p)));
 assert.ok(!flSum.problems.some(p=>/Mark/.test(p)));         // former agent is NOT a needs-attention item
 delete c.SpreadsheetApp;
 console.log('v2.23 checks passed: Macy former + union with saved copies, First Load nicknames (Matt = Matthew Rademaker), former-agent rows, unknown names + unreadable dates reported, dates inside text.');
+
+
+// ===================================================== v2.24: Term Sheets = CRM "Followup Stage" report
+// October 13: the CRM report (Sep 30 - Oct 31) lists bilal leggett (Ella) and
+// CLARENCE MARTIN (Matthew). Dead leads worked this month no longer count; a
+// lead touched late on Sep 30 Eastern (the report's first day) does.
+// Also: a saved mapping that still says Follow up + Dead migrates to Follow up only.
+c.PropertiesService = { getScriptProperties: () => ({ getProperty: () => JSON.stringify({
+  BONUS: { START:'2026-08-25', END:'2026-09-30' },
+  MOMENTUM: { PIPELINE_MAP: { 'Term Sheets': {pipeline:'Factoring Prospect', stages:['Follow up','Dead or Lost'], status:'', window:'active'} } }
+}) }) };
+const m24=realGetCfg_();
+same(m24.MOMENTUM.PIPELINE_MAP['Term Sheets'].stages,['Follow up']);
+assert.equal(m24.MOMENTUM.PIPELINE_MAP['Term Sheets'].graceDays,1);
+// the contest window rolled forward to the current calendar month
+const nowY=new Date().getFullYear(), nowM=new Date().getMonth();
+const p2=(n)=>String(n).padStart(2,'0');
+assert.equal(m24.BONUS.START,nowY+'-'+p2(nowM+1)+'-01');
+assert.equal(m24.BONUS.END,nowY+'-'+p2(nowM+1)+'-'+p2(new Date(nowY,nowM+1,0).getDate()));
+// a window that is still running is left alone
+c.PropertiesService = { getScriptProperties: () => ({ getProperty: () => JSON.stringify({
+  BONUS: { START:'2026-10-01', END:'2099-12-31' } }) }) };
+assert.equal(realGetCfg_().BONUS.END,'2099-12-31');
+delete c.PropertiesService;
+
+assert.equal(c.ghlShiftIsoDays_('2026-10-01T04:00:00Z',-1),'2026-09-30T04:00:00Z');
+assert.equal(c.ghlShiftIsoDays_('2026-10-01T04:00:00Z',0),'2026-10-01T04:00:00Z');
+
+vm.runInContext(`getCfg_ = function () { return {
+  AGENTS: [{name:'Daisy May'}, {name:'Ella Shaw'}, {name:'Matthew Rademaker'}],
+  POINTS: {AUTO:false, PER_OUTBOUND_CALL:1, PER_TALK_MINUTE:4},
+  MOMENTUM: {
+    MODE:'api', API_TOKEN:'t', LOCATION_ID:'tsloc24',
+    PIPELINE_MAP: { 'Term Sheets': {pipeline:'Factoring Prospect', stages:['Follow up'], status:'', window:'active', graceDays:1} },
+    STAGE_FETCH_MAX_PAGES: 10
+  } }; };`, c);
+c.GHL_RUN_CACHE = null;
+c.ghlGet_=function(m,path,version,params){
+  if(path==='/opportunities/pipelines')return R200({pipelines:[
+    {id:'PF',name:'Factoring Prospect',stages:[
+      {id:'S_NEW',name:'New'},{id:'S_FU',name:'Follow up '},{id:'S_DEAD',name:'Dead or Lost'}]}]});
+  if(path==='/users/')return R200({users:[{id:'u1',name:'Daisy May'},{id:'u2',name:'Ella Shaw'},{id:'u4',name:'Matthew Rademaker'}]});
+  if(path==='/opportunities/search'){
+    const byStage={
+      S_FU:[
+        {id:'F1',pipelineStageId:'S_FU',status:'open',assignedTo:'u4',contactId:'c1',name:'CLARENCE MARTIN',createdAt:'2026-10-12T15:00:00Z'},
+        {id:'F2',pipelineStageId:'S_FU',status:'open',assignedTo:'u2',contactId:'c2',name:'bilal leggett',createdAt:'2026-09-30T21:30:00Z'},  // Sep 30 evening ET
+        {id:'F3',pipelineStageId:'S_FU',status:'open',assignedTo:'u1',contactId:'c3',name:'old Daisy lead',createdAt:'2026-09-11T12:00:00Z',updatedAt:'2026-09-21T12:00:00Z'},
+        {id:'F4',pipelineStageId:'S_FU',status:'open',assignedTo:'u4',contactId:'c4',name:'old Matthew lead',createdAt:'2026-09-23T12:00:00Z'}
+      ],
+      S_DEAD:[
+        {id:'D1',pipelineStageId:'S_DEAD',status:'lost',assignedTo:'u4',contactId:'c5',name:'Mohammed Aziz',createdAt:'2026-10-02T12:00:00Z',lastStageChangeAt:'2026-10-09T12:00:00Z'},
+        {id:'D2',pipelineStageId:'S_DEAD',status:'open',assignedTo:'u2',contactId:'c6',name:'Alla _',createdAt:'2026-10-05T12:00:00Z',lastStageChangeAt:'2026-10-12T12:00:00Z'}
+      ]
+    };
+    const list=byStage[params.pipelineStageId]||[];
+    return R200({opportunities:list,meta:{total:list.length}});
+  }
+  return R200({});
+};
+const ts24={'Daisy May':{cols:{}},'Ella Shaw':{cols:{}},'Matthew Rademaker':{cols:{}}};
+const ts24Sum={lines:[],problems:[]};
+c.fetchMomentumApi_('2026-10-01T04:00:00Z',null,ts24,ts24Sum);
+assert.equal(ts24['Ella Shaw'].cols['Term Sheets'],'1',ts24Sum.lines.join('\n'));          // bilal (Sep 30 evening ET)
+assert.equal(ts24['Matthew Rademaker'].cols['Term Sheets'],'1');                            // CLARENCE only — Dead leads no longer count
+assert.equal(ts24['Daisy May'].cols['Term Sheets'],'0');
+assert.ok(ts24Sum.lines.some(l=>/Term Sheets: 2/.test(l)));
+console.log('v2.24 checks passed: Term Sheets = Follow up only + 1-day grace (Ella 1, Matthew 1), Dead migration, contest window auto-rolls to the calendar month.');

@@ -1,3 +1,13 @@
+// v2.24 — TERM SHEETS = the CRM's "Factoring Opportunity Count Followup
+//            Stage" report: Follow up stage ONLY (Dead dropped), worked in the
+//            window, and the window opens one day before the 1st (graceDays:
+//            1) because that report's range runs "Sep 30 - Oct 31".
+//            User-confirmed 10/13: Ella 1 (bilal leggett), Matthew 1 (CLARENCE
+//            MARTIN). BONUS CONTEST window = the current calendar month
+//            (Oct 1 - Oct 31); a saved window that already ended rolls forward
+//            automatically. FIRST LOAD: a date cell that is not a date
+//            ("$795 ETF" — a former agent's row) is an info line, no longer a
+//            NEEDS ATTENTION item (it cannot change any count).
 // v2.23 — Macy Norman left: added to FORMER_AGENTS. The built-in former list
 //            is now always UNIONED with the saved Settings copy (an older save
 //            that only knew Mark + Todd no longer brings Macy back). FIRST
@@ -439,8 +449,11 @@ const DEFAULT_CONFIG = {
   //   policies | premium | doubleIncentive | factoringWon |
   //   reviewsGoogle | reviewsTrustpilot | reviewsBbbFb
   BONUS: {
-    START: '2026-08-25',                       // contest window start (yyyy-MM-dd)
-    END: '2026-09-30',                         // contest window end
+    START: '2026-10-01',                       // contest window start (yyyy-MM-dd)
+    END: '2026-10-31',                         // contest window end
+    // v2.24: when the saved window has already ended, the next run rolls it
+    // to the current calendar month (1st -> last day) automatically.
+    AUTO_ROLL_MONTH: true,
     BUSINESS_NAME: 'QP Trucking Solutions',    // for the review-total lookups
     GOOGLE_API_KEY: '',                        // optional (Google Places API)
     TRUSTPILOT_API_KEY: '',                    // optional (Trustpilot API)
@@ -530,9 +543,10 @@ const DEFAULT_CONFIG = {
     // Which CRM pipeline + stage (+ optional status) fills which doc column.
     // window: 'all' = whole board as of now, 'month' = only items touched this month.
     PIPELINE_MAP: {
-      // v2.19: Follow up + Dead (a deal worked this month that then died
-      // still earned its term sheet), window 'active' = worked this month.
-      'Term Sheets':     { pipeline: 'Factoring Prospect',     stages: ['Follow up', 'Dead'], status: '', window: 'active' },
+      // v2.24: Follow up ONLY, worked in the window — the CRM's "Factoring
+      // Opportunity Count Followup Stage" report (its range opens the day
+      // before the 1st, hence graceDays: 1). User-confirmed 10/13/2026.
+      'Term Sheets':     { pipeline: 'Factoring Prospect',     stages: ['Follow up'], status: '', window: 'active', graceDays: 1 },
       // window 'active' = leads worked this month (any date field in the
       // month) — matches the CRM's Follow-up stage reports (v2.18).
       'Lead/Ins Quotes': { pipeline: 'Insurance Quote Needed', stage: 'Follow up',   status: '',     window: 'active' },
@@ -635,13 +649,17 @@ function getCfg_() {
     // Sep report counts a deal that was worked and then died — Twisted
     // Express). User-confirmed 092726: 1 Daisy, 4 Ella, 1 Mark, 3 Matthew,
     // 1 Todd.
+    // v2.24: Follow up ONLY again — the CRM's Followup Stage report is the
+    // agreed source (10/13: Ella 1, Matthew 1; the Dead rule gave 5 / 15).
     if (pm['Term Sheets']) {
       if (pm['Term Sheets'].window === 'month' || pm['Term Sheets'].window === 'all') {
         pm['Term Sheets'].window = 'active';
       }
-      if (!pm['Term Sheets'].stages || !pm['Term Sheets'].stages.length) {
-        pm['Term Sheets'].stages = ['Follow up', 'Dead'];
-      }
+      const tsStages = (pm['Term Sheets'].stages || []).filter(function (st) {
+        return !/^dead/i.test(String(st || '').trim());
+      });
+      pm['Term Sheets'].stages = tsStages.length ? tsStages : ['Follow up'];
+      if (pm['Term Sheets'].graceDays === undefined) pm['Term Sheets'].graceDays = 1;
     }
     // v2.18: Lead/Ins leads = the leads WORKED this month (the CRM's own
     // Follow-up report population), not the whole board and not
@@ -669,6 +687,20 @@ function getCfg_() {
   // table, the review tracker or the Dashboard — even when an older saved
   // Settings copy (which replaces the default AGENTS list wholesale) still
   // lists them.
+  // v2.24: contest window = the current calendar month once the saved one is over.
+  if (cfg.BONUS && cfg.BONUS.AUTO_ROLL_MONTH !== false) {
+    try {
+      const nowB = new Date();
+      const yB = Number(Utilities.formatDate(nowB, TZ, 'yyyy'));
+      const mB = Number(Utilities.formatDate(nowB, TZ, 'M'));
+      const firstYmd = Utilities.formatDate(new Date(yB, mB - 1, 1), TZ, 'yyyy-MM-dd');
+      const lastYmd = Utilities.formatDate(new Date(yB, mB, 0), TZ, 'yyyy-MM-dd');
+      if (!cfg.BONUS.END || String(cfg.BONUS.END) < firstYmd) {
+        cfg.BONUS.START = firstYmd;
+        cfg.BONUS.END = lastYmd;
+      }
+    } catch (e) { /* keep the saved window */ }
+  }
   // v2.23: the built-in list is always unioned in — a saved copy made before
   // someone left would otherwise bring them back.
   cfg.FORMER_AGENTS = normalizeNameList_(normalizeNameList_(cfg.FORMER_AGENTS).concat(DEFAULT_CONFIG.FORMER_AGENTS || []));
@@ -1769,9 +1801,12 @@ function fetchFirstLoadSheet_(data, summary, fromYmd, toYmd) {
         ' — use the agent\u2019s name as in Settings (e.g. "Matthew" or "Matthew Rademaker"), or add a nickname under' +
         ' Settings -> First Load Factored -> Name aliases (e.g. Matt = Matthew Rademaker).');
     }
+    // v2.24: an info line, not a NEEDS ATTENTION item — such a row can never
+    // change a count, and it is often not a date at all ("$795 ETF").
     if (badDates.length) {
-      summary.problems.push('First Load: the date could not be read for ' + badDates.join(', ') +
-        ' — type it as a date (e.g. ' + Utilities.formatDate(new Date(), TZ, 'M/d/yyyy') + ').');
+      summary.lines.push('First Load: skipped ' + badDates.length + ' row(s) whose date cell is not a date — ' +
+        badDates.join(', ') + ' (type a date there, e.g. ' + Utilities.formatDate(new Date(), TZ, 'M/d/yyyy') +
+        ', if it should count).');
     }
   } catch (e) {
     summary.problems.push('First Load sheet failed: ' + e);
@@ -2321,7 +2356,7 @@ function fetchMomentumApi_(fromIso, toIso, data, summary, forceWindow) {
         // (any date field inside it). Used for Lead/Ins Quotes so the lead
         // population matches the CRM's Follow-up stage reports: leads
         // created earlier but still worked count; stale leads do not.
-        if (cfg.window === 'active' && monthStartIso && !ghlOppActiveInMonth_(o, monthStartIso, toIso)) {
+        if (cfg.window === 'active' && monthStartIso && !ghlOppActiveInMonth_(o, ghlShiftIsoDays_(monthStartIso, -(Number(cfg.graceDays) || 0)), toIso)) {
           windowSkipped[col] = (windowSkipped[col] || 0) + 1;
           return;
         }
@@ -3932,6 +3967,15 @@ function ghlOppDatesLabel_(o) {
   } catch (e) {
     return 'no dates';
   }
+}
+
+// v2.24: an ISO timestamp moved by N days ("graceDays" — the CRM's own
+// month report opens the day before the 1st).
+function ghlShiftIsoDays_(iso, days) {
+  if (!days) return iso;
+  const ms = new Date(iso).getTime();
+  if (isNaN(ms)) return iso;
+  return new Date(ms + days * 86400000).toISOString().replace(/\.\d{3}Z$/, 'Z');
 }
 
 function ghlOppActiveInMonth_(o, fromIso, toIso) {
