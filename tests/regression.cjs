@@ -373,7 +373,7 @@ vm.runInContext(`getCfg_ = function () { return {
   MOMENTUM: {
     MODE:'api', API_TOKEN:'t', LOCATION_ID:'intloc',
     PIPELINE_MAP: {
-      'Term Sheets':     {pipeline:'Factoring Prospect',     stage:'Follow up',   status:'',   window:'all'},
+      'Signed Factoring App': {pipeline:'Factoring Prospect', stages:['Signed Decipher App & Contracts'], status:'', window:'all'},
       'Lead/Ins Quotes': {pipeline:'Insurance Quote Needed', stage:'Follow up',   status:'',   window:'all'},
       'Policies Bound':  {pipeline:'Insurance Quote Needed', stage:'Closed sale', status:'won', window:'month'},
       'Premium Written': {pipeline:'Insurance Quote Needed', stage:'Closed sale', status:'won', window:'month'}
@@ -386,7 +386,7 @@ c.ghlGet_=function(m,path,version,params){
   apiCalls.push({path:path,params:params||{}});
   if(path==='/opportunities/pipelines')return R200({pipelines:[
     {id:'P_INS',name:'Insurance Quote Needed',stages:[{id:'S_FU',name:'Follow up'},{id:'S_CS',name:'Closed sale'}]},
-    {id:'P_FAC',name:'Factoring Prospect',stages:[{id:'S_TFU',name:'Follow up'},{id:'S_TCS',name:'Closed sale'}]}
+    {id:'P_FAC',name:'Factoring Prospect',stages:[{id:'S_TFU',name:'Follow up'},{id:'S_SDA',name:'Signed Decipher App & Contracts'},{id:'S_TCS',name:'Closed sale'}]}
   ]});
   if(path==='/users/')return R200({users:[
     {id:'u_daisy',name:'Daisy May'},{id:'u_mark',name:'Mark Brown'},{id:'u_carol',name:'Carol Fields'}]});
@@ -416,9 +416,9 @@ c.ghlGet_=function(m,path,version,params){
       {id:'CS2',pipelineStageId:'S_CS',status:'won',assignedTo:'u_daisy',wonAt:'2026-09-22T00:00:00Z',monetaryValue:2500,contactId:'cc2'},
       {id:'CS3',pipelineStageId:'S_CS',status:'won',assignedTo:'u_mark', wonAt:'2026-08-15T00:00:00Z',monetaryValue:999, contactId:'cc3'}
     ],meta:{total:3}});
-    if(pi==='P_FAC'&&st==='S_TFU'){
+    if(pi==='P_FAC'&&st==='S_SDA'){
       const list=[];
-      for(let i=0;i<7;i++)list.push({id:'TS'+i,pipelineStageId:'S_TFU',status:'open',assignedTo:'u_daisy',name:'TS '+i});
+      for(let i=0;i<7;i++)list.push({id:'TS'+i,pipelineStageId:'S_SDA',status:'open',assignedTo:'u_daisy',name:'TS '+i});
       return R200({opportunities:list,meta:{total:7}});
     }
     if(pi==='P_FAC'&&!st)return R200({opportunities:[
@@ -433,7 +433,9 @@ const intData={'Daisy May':{cols:{}},'Mark Brown':{cols:{}}};
 const intSum={lines:[],problems:[]};
 c.fetchMomentumApi_('2026-09-01T04:00:00Z',null,intData,intSum);
 assert.equal(intData['Daisy May'].cols['Lead/Ins Quotes'],'1247/249');  // v2.18: every attributed lead counts; 249 have quote files
-assert.equal(intData['Daisy May'].cols['Term Sheets'],'7');
+assert.equal(intData['Daisy May'].cols['Signed Factoring App'],'7');
+assert.ok(!apiCalls.some(a=>a.path==='/opportunities/search'&&a.params.pipelineStageId==='S_TFU'),
+  'v2.25: the Follow up stage of the Factoring pipeline is never fetched for the column');
 assert.equal(intData['Daisy May'].cols['Policies Bound'],'1');
 assert.equal(intData['Daisy May'].cols['Premium Written'],'2,500');
 assert.equal(intData['Mark Brown'].cols['Lead/Ins Quotes'],'0/0');     // valid column => 0 published
@@ -635,8 +637,15 @@ c.PropertiesService = {
   }
 };
 const mig = realGetCfg_();
-assert.equal(mig.MOMENTUM.PIPELINE_MAP['Term Sheets'].window,'active');   // v2.19: worked-this-month
-assert.equal(JSON.stringify(mig.MOMENTUM.PIPELINE_MAP['Term Sheets'].stages),JSON.stringify(['Follow up','Dead'])); // died-after-work counts
+// v2.25: a saved copy that still says 'Term Sheets' is renamed to
+// 'Signed Factoring App' and re-pointed at Signed Decipher App & Contracts.
+assert.equal(mig.MOMENTUM.PIPELINE_MAP['Term Sheets'],undefined);
+const migSF=mig.MOMENTUM.PIPELINE_MAP['Signed Factoring App'];
+assert.equal(migSF.window,'active');                                    // worked-this-month
+assert.equal(JSON.stringify(migSF.stages),JSON.stringify(['Signed Decipher App & Contracts'])); // v2.25 stage
+assert.equal(migSF.stage,'Signed Decipher App & Contracts');
+assert.equal(migSF.pipeline,'Factoring Prospect');                      // pipeline kept
+assert.equal(migSF.graceDays,undefined);                               // Follow up grace dropped
 assert.equal(mig.MOMENTUM.PIPELINE_MAP['Lead/Ins Quotes'].window,'active'); // v2.18: worked-this-month
 assert.equal(mig.MOMENTUM.PIPELINE_MAP['Policies Bound'].window,'month');   // won-this-month stays
 assert.equal(mig.MOMENTUM.PIPELINE_MAP['Premium Written'].window,'month');
@@ -809,46 +818,44 @@ assert.ok(liSum.lines.some(l=>/1 Follow-Up lead\(s\) not touched since 2026-09-0
 assert.ok(liSum.lines.some(l=>/5 Follow-Up lead\(s\) counted as LEADS with no findable quote document/.test(l)),
   'leads without findable quotes are still counted, visibly');
 
-// ------------------- v2.19: Term Sheets = Follow up + Dead worked this month
-// The user's September mapping: 1 Daisy, 4 Ella, 1 Mark, 3 Matthew, 1 Todd
-// (= the CRM report's 10 rows, INCLUDING Twisted Express — created Sep 2025,
-// worked and moved to Dead in Sep 2026). Stale and New-stage leads excluded.
+// ------------------- v2.25: Signed Factoring App = Signed Decipher App &
+// Contracts, worked this month. The old Follow up / Dead stages must NOT be
+// counted any more, a deal created earlier but worked in the month DOES count,
+// a stale deal does not, and the exact-CRM-name resolution works (the stage is
+// "Signed Decipher App & Contracts" — an ampersand, which ghlNorm_ drops).
 vm.runInContext(`getCfg_ = function () { return {
   AGENTS: [{name:'Daisy May'}, {name:'Ella Shaw'}, {name:'Mark Brown'}, {name:'Matthew Rademaker'}, {name:'Todd Parker'}],
   POINTS: {AUTO:false, PER_OUTBOUND_CALL:1, PER_TALK_MINUTE:4},
   MOMENTUM: {
     MODE:'api', API_TOKEN:'t', LOCATION_ID:'tsloc',
-    PIPELINE_MAP: { 'Term Sheets': {pipeline:'Factoring Prospect', stages:['Follow up','Dead'], status:'', window:'active'} },
+    PIPELINE_MAP: { 'Signed Factoring App': {pipeline:'Factoring Prospect', stages:['Signed Decipher App & Contracts'], status:'', window:'active'} },
     STAGE_FETCH_MAX_PAGES: 10
   } }; };`, c);
 c.GHL_RUN_CACHE = null;
 c.ghlGet_=function(m,path,version,params){
   if(path==='/opportunities/pipelines')return R200({pipelines:[
     {id:'PF',name:'Factoring Prospect',stages:[
-      {id:'S_NEW',name:'New'},{id:'S_FU',name:'Follow up '},{id:'S_DEAD',name:'Dead or Lost'}]}]});
+      {id:'S_NEW',name:'New'},{id:'S_FU',name:'Follow up '},{id:'S_DEAD',name:'Dead or Lost'},
+      {id:'S_SIGNED',name:'Signed Decipher App & Contracts'},{id:'S_CLOSED',name:'Closed sale'}]}]});
   if(path==='/users/')return R200({users:[{id:'u1',name:'Daisy May'},{id:'u2',name:'Ella Shaw'},
     {id:'u3',name:'Mark Brown'},{id:'u4',name:'Matthew Rademaker'},{id:'u5',name:'Todd Parker'}]});
   if(path==='/opportunities/search'){
     const byStage={
+      S_SIGNED:[
+        {id:'G1',pipelineStageId:'S_SIGNED',status:'open',assignedTo:'u2',contactId:'c1',name:'bilal leggett',createdAt:'2026-10-12'},
+        {id:'G2',pipelineStageId:'S_SIGNED',status:'open',assignedTo:'u4',contactId:'c2',name:'CLARENCE MARTIN',createdAt:'2026-10-13'},
+        {id:'G3',pipelineStageId:'S_SIGNED',status:'open',assignedTo:'u2',contactId:'c3',name:'Older lead signed now',createdAt:'2026-08-04',lastStageChangeAt:'2026-10-06'},
+        {id:'G4',pipelineStageId:'S_SIGNED',status:'open',assignedTo:'u3',contactId:'c4',name:'Stale signed deal',createdAt:'2026-02-01',updatedAt:'2026-03-01'}
+      ],
       S_FU:[
-        {id:'F1',pipelineStageId:'S_FU',status:'open',assignedTo:'u4',contactId:'c1',name:'Michael Key',createdAt:'2026-09-23'},
-        {id:'F2',pipelineStageId:'S_FU',status:'open',assignedTo:'u2',contactId:'c2',name:'Archie Bradfield',createdAt:'2026-06-26',updatedAt:'2026-09-08'},
-        {id:'F3',pipelineStageId:'S_FU',status:'open',assignedTo:'u4',contactId:'c3',name:'Castro Mora',createdAt:'2026-09-11'},
-        {id:'F4',pipelineStageId:'S_FU',status:'open',assignedTo:'u2',contactId:'c4',name:'sam',createdAt:'2026-09-14'},
-        {id:'F5',pipelineStageId:'S_FU',status:'open',assignedTo:'u2',contactId:'c5',name:'Mark Runyon',createdAt:'2026-09-14'},
-        {id:'F6',pipelineStageId:'S_FU',status:'open',assignedTo:'u2',contactId:'c6',name:'Robenson Dargenson',createdAt:'2026-09-09'},
-        {id:'F7',pipelineStageId:'S_FU',status:'open',assignedTo:'u1',contactId:'c7',name:'Basil Abdullah',createdAt:'2026-09-11'},
-        {id:'F8',pipelineStageId:'S_FU',status:'open',assignedTo:'u3',contactId:'c8',name:'Stacy Cox',createdAt:'2026-07-20',updatedAt:'2026-09-10'},
-        {id:'F9',pipelineStageId:'S_FU',status:'open',assignedTo:'u5',contactId:'c9',name:'Darrell Gray',createdAt:'2026-09-12'},
-        {id:'F10',pipelineStageId:'S_FU',status:'open',assignedTo:'u2',contactId:'c10',name:'Stale Ella lead',createdAt:'2026-04-01',updatedAt:'2026-04-15'},
-        {id:'F11',pipelineStageId:'S_FU',status:'open',assignedTo:'u3',contactId:'c11',name:'Stale Mark lead',createdAt:'2026-03-01',updatedAt:'2026-03-15'},
-        {id:'F12',pipelineStageId:'S_FU',status:'open',assignedTo:'u4',contactId:'c12',name:'Stale Matthew lead',createdAt:'2026-05-01',updatedAt:'2026-05-15'}
+        {id:'F1',pipelineStageId:'S_FU',status:'open',assignedTo:'u1',contactId:'c5',name:'Still in Follow up',createdAt:'2026-10-02'},
+        {id:'F2',pipelineStageId:'S_FU',status:'open',assignedTo:'u1',contactId:'c6',name:'Another Follow up',createdAt:'2026-10-04'}
       ],
       S_DEAD:[
-        {id:'D1',pipelineStageId:'S_DEAD',status:'lost',assignedTo:'u4',contactId:'c13',name:'Twisted Express',createdAt:'2025-09-19',lastStageChangeAt:'2026-09-15'}
+        {id:'D1',pipelineStageId:'S_DEAD',status:'lost',assignedTo:'u5',contactId:'c7',name:'Died mid-month',createdAt:'2025-09-19',lastStageChangeAt:'2026-10-15'}
       ],
       S_NEW:[
-        {id:'N1',pipelineStageId:'S_NEW',status:'open',assignedTo:'u1',contactId:'c14',name:'Brand new lead',createdAt:'2026-09-20'}
+        {id:'N1',pipelineStageId:'S_NEW',status:'open',assignedTo:'u1',contactId:'c8',name:'Brand new lead',createdAt:'2026-10-20'}
       ]
     };
     const list=byStage[params.pipelineStageId]||[];
@@ -859,21 +866,83 @@ c.ghlGet_=function(m,path,version,params){
 const tsData={}; ['Daisy May','Ella Shaw','Mark Brown','Matthew Rademaker','Todd Parker']
   .forEach(function(n){ tsData[n]={cols:{}}; });
 const tsSum={lines:[],problems:[]};
-c.fetchMomentumApi_('2026-09-01T04:00:00Z',null,tsData,tsSum);
-assert.equal(tsData['Daisy May'].cols['Term Sheets'],'1');
-assert.equal(tsData['Ella Shaw'].cols['Term Sheets'],'4');            // incl. Archie (created Jun, worked Sep)
-assert.equal(tsData['Mark Brown'].cols['Term Sheets'],'1');           // stale lead excluded
-assert.equal(tsData['Matthew Rademaker'].cols['Term Sheets'],'3');    // incl. Twisted Express (Dead, worked Sep)
-assert.equal(tsData['Todd Parker'].cols['Term Sheets'],'1');
-assert.ok(tsSum.lines.some(l=>/Term Sheets: 10/.test(l)),'total is the report\u2019s 10 rows');
-// v2.21: the CRM renamed the stage "Dead" -> "Dead or Lost" (and "Follow up "
-// carries a trailing space); the stored mapping still says "Dead" and must
-// resolve anyway — visibly.
-assert.ok(tsSum.lines.some(l=>/stage "Dead" matched the CRM stage "Dead or Lost"/.test(l)),
-  'the prefix match is reported');
-assert.ok(tsSum.lines.some(l=>/3 lead\(s\) not touched since 2026-09-01 were EXCLUDED from Term Sheets/.test(l)),
-  'stale leads are reported as excluded');
-assert.ok(!tsSum.problems.some(p=>/was not found in pipeline/.test(p)),'both mapped stages resolved');
+c.fetchMomentumApi_('2026-10-01T04:00:00Z',null,tsData,tsSum);
+assert.equal(tsData['Daisy May'].cols['Signed Factoring App'],'0');            // Follow up no longer counts
+assert.equal(tsData['Ella Shaw'].cols['Signed Factoring App'],'2');            // bilal + the older lead re-signed in Oct
+assert.equal(tsData['Matthew Rademaker'].cols['Signed Factoring App'],'1');    // CLARENCE MARTIN
+assert.equal(tsData['Mark Brown'].cols['Signed Factoring App'],'0');           // stale deal excluded
+assert.equal(tsData['Todd Parker'].cols['Signed Factoring App'],'0');          // Dead stage no longer counts
+assert.equal(tsData['Daisy May'].cols['Term Sheets'],undefined);               // the old column is gone
+assert.ok(tsSum.lines.some(l=>/Signed Factoring App: 3/.test(l)),
+  'total counts only the Signed Decipher App & Contracts deals worked this month');
+assert.ok(tsSum.lines.some(l=>/Signed Factoring App = pipeline "Factoring Prospect" \/ stage "Signed Decipher App & Contracts" \/ worked this month/.test(l)),
+  'the morning email names the pipeline + stage the column came from');
+assert.ok(tsSum.lines.some(l=>/1 lead\(s\) not touched since 2026-10-01 were EXCLUDED from Signed Factoring App/.test(l)),
+  'stale deals are reported as excluded');
+assert.ok(!tsSum.problems.some(p=>/was not found in pipeline/.test(p)),'the ampersand stage name resolves');
+
+// ---- a saved mapping written by the PREVIOUS version (Follow up + Dead, or a
+//      Dashboard save with no stages array) is migrated by the real getCfg_ and
+//      never keeps counting Follow up / Dead.
+c.PropertiesService = {
+  getScriptProperties: function () {
+    return { getProperty: function () {
+      return JSON.stringify({ MOMENTUM: { PIPELINE_MAP: {
+        'Term Sheets': { pipeline: 'Factoring Prospect', stages: ['Follow up','Dead'], status: '', window: 'active', graceDays: 1 }
+      } } });
+    } };
+  }
+};
+const migOldTermSheets = realGetCfg_();
+assert.equal(JSON.stringify(migOldTermSheets.MOMENTUM.PIPELINE_MAP['Signed Factoring App'].stages),JSON.stringify(['Signed Decipher App & Contracts']));
+assert.equal(migOldTermSheets.MOMENTUM.PIPELINE_MAP['Signed Factoring App'].window,'active');
+assert.equal(migOldTermSheets.MOMENTUM.PIPELINE_MAP['Term Sheets'],undefined);
+assert.equal(migOldTermSheets.MOMENTUM.PIPELINE_MAP['Signed Factoring App'].graceDays,undefined);
+delete c.PropertiesService;
+
+// ---- the doc table: the old "Term Sheets" header is renamed in place, and
+//      every spelling of the new header resolves to the same column.
+vm.runInContext(`getCfg_ = function () { return {
+  AGENTS: [{name:'Daisy May'}], FORMER_AGENTS: [],
+  POINTS: {AUTO:false, PER_OUTBOUND_CALL:1, PER_TALK_MINUTE:4} }; };`, c);
+[['Term Sheets','3'],['SIGNED FACTORING APP','3'],['Signed Factoring Application','3'],
+ ['Signed Factoring App & Contracts','3']].forEach(function (pair) {
+  const hv=[['Agent','Total Outbound + Inbound','% Achieved', pair[0], 'Lead/Ins Quotes'],
+            ['Daisy May','0','0%','0','0/0'], ['Total','0','0%','9','0/0']];
+  const hcells=hv.map(row=>row.map(v=>({getText:()=>v,setText:n=>{v=n;}})));
+  const htable={getNumRows:()=>hcells.length,getCell:(r,i)=>hcells[r][i],
+    getRow:r=>({getNumCells:()=>hcells[r].length,getCell:i=>hcells[r][i]}),removeRow:()=>{}};
+  const hsum={lines:[],problems:[]};
+  c.fillTable_({getBody:()=>({getTables:()=>[htable]})},
+    {'Daisy May':{outbound:null,firstLoad:null,socialMedia:null,cols:{'Signed Factoring App':'3'}}},new Date(),hsum);
+  assert.equal(hcells[1][3].getText(),'3', 'header "' + pair[0] + '" fills the column');
+  assert.equal(hcells[0][3].getText(),'SIGNED FACTORING APP','header "' + pair[0] + '" is renamed in the doc');
+  if (pair[0] === 'Term Sheets') {
+    assert.ok(hsum.lines.some(l=>/renamed to "SIGNED FACTORING APP"/.test(l)),'the rename is reported');
+  }
+});
+// an already-renamed doc is left alone (no rename line, same value)
+{
+  const hv=[['Agent','Total Outbound + Inbound','SIGNED FACTORING APP'],['Daisy May','0','5'],['Total','0','5']];
+  const hcells=hv.map(row=>row.map(v=>({getText:()=>v,setText:n=>{v=n;}})));
+  const htable={getNumRows:()=>hcells.length,getCell:(r,i)=>hcells[r][i],
+    getRow:r=>({getNumCells:()=>hcells[r].length,getCell:i=>hcells[r][i]}),removeRow:()=>{}};
+  const hsum={lines:[],problems:[]};
+  c.fillTable_({getBody:()=>({getTables:()=>[htable]})},
+    {'Daisy May':{outbound:null,firstLoad:null,socialMedia:null,cols:{'Signed Factoring App':'5'}}},new Date(),hsum);
+  assert.equal(hcells[0][2].getText(),'SIGNED FACTORING APP');
+  assert.ok(!hsum.lines.some(l=>/renamed to/.test(l)));
+}
+
+// ---- the bonus metric followed the rename (and still reads the old type name)
+assert.equal(c.contestMetricValues_({__agents:['Daisy May'],'Daisy May':{cols:{'Signed Factoring App':'4'}}},'signedFactoringApp')['Daisy May'],4);
+assert.equal(c.contestMetricValues_({__agents:['Daisy May'],'Daisy May':{cols:{'Term Sheets':'4'}}},'termSheets')['Daisy May'],4);
+assert.equal(JSON.stringify(JSON.parse(vm.runInContext(
+  "JSON.stringify(DEFAULT_CONFIG.BONUS.PROGRAMS.filter(p=>p.type==='signedFactoringApp'))",c)).map(p=>p.name)),
+  JSON.stringify(['Highest Signed Factoring Apps']));
+assert.equal(JSON.stringify(JSON.parse(vm.runInContext(
+  "JSON.stringify(DEFAULT_CONFIG.MOMENTUM.PIPELINE_MAP['Signed Factoring App'].stages)",c))),
+  JSON.stringify(['Signed Decipher App & Contracts']));
 
 // ------------------- v2.21: forgiving stage-name resolution
 const rStages=[{id:'S1',name:'Follow up '},{id:'S2',name:'Dead or Lost'},{id:'S3',name:'Closed sale'}];
@@ -892,8 +961,16 @@ const same=(a,b,msg)=>assert.equal(JSON.stringify(a),JSON.stringify(b),msg);
 // Mark Brown and Todd Parker left. Saved Settings REPLACE the default agent
 // list wholesale, so a saved copy that still lists them must not bring them back.
 const defNames=JSON.parse(vm.runInContext('JSON.stringify(DEFAULT_CONFIG.AGENTS.map(a=>a.name))',c));
-same(defNames,['Daisy May','Ella Shaw','Macy Norman','Matthew Rademaker','Mitch Kean','Mason Morris']);
-same(JSON.parse(vm.runInContext('JSON.stringify(DEFAULT_CONFIG.FORMER_AGENTS)',c)),['Mark Brown','Todd Parker']);
+same(defNames,['Daisy May','Ella Shaw','Matthew Rademaker','Mitch Kean','Mason Morris']);
+same(JSON.parse(vm.runInContext('JSON.stringify(DEFAULT_CONFIG.FORMER_AGENTS)',c)),['Mark Brown','Todd Parker','Macy Norman']);
+// v2.23: an older saved copy that lists Macy Norman does NOT bring her back —
+// the built-in former list is merged into whatever Settings saved.
+c.PropertiesService = { getScriptProperties: () => ({ getProperty: () => JSON.stringify({
+  AGENTS: [{name:'Daisy May'},{name:'Macy Norman'}], FORMER_AGENTS: ['Mark Brown','Todd Parker']
+}) }) };
+same(realGetCfg_().AGENTS.map(a=>a.name),['Daisy May']);
+same(realGetCfg_().FORMER_AGENTS,['Mark Brown','Todd Parker','Macy Norman']);
+delete c.PropertiesService;
 
 c.PropertiesService = { getScriptProperties: () => ({ getProperty: () => JSON.stringify({
   AGENTS: [{name:'Daisy May',ghlUserId:'d1'},{name:'Mark Brown',ghlUserId:'m1'},{name:'  todd   PARKER '},{name:'Mason Morris'}],
@@ -901,14 +978,16 @@ c.PropertiesService = { getScriptProperties: () => ({ getProperty: () => JSON.st
 }) }) };
 const fa=realGetCfg_();   // REAL getCfg_ over a saved copy that still lists both
 same(fa.AGENTS.map(a=>a.name),['Daisy May','Mason Morris']);        // stripped at load
-same(fa.FORMER_AGENTS,['Mark Brown','Todd Parker']);                // default list applies to old saved copies
+same(fa.FORMER_AGENTS,['Mark Brown','Todd Parker','Macy Norman']);  // built-in list is always merged in (v2.23)
 same(Object.keys(fa.BONUS.REVIEWS.google),['Daisy May']);           // review counts cleaned too
 same(Object.keys(fa.BONUS.REVIEWS.trustpilot),[]);
-// clearing the list in Settings is respected (someone who came back)
+// v2.23: the BUILT-IN list always applies — clearing the Settings copy alone
+// no longer brings Mark Brown back (remove the name from the built-in list to
+// reinstate someone who returned).
 c.PropertiesService = { getScriptProperties: () => ({ getProperty: () => JSON.stringify({
   AGENTS: [{name:'Daisy May'},{name:'Mark Brown'}], FORMER_AGENTS: []
 }) }) };
-same(realGetCfg_().AGENTS.map(a=>a.name),['Daisy May','Mark Brown']);
+same(realGetCfg_().AGENTS.map(a=>a.name),['Daisy May']);
 // with NO saved settings at all the seed is already clean
 c.PropertiesService = { getScriptProperties: () => ({ getProperty: () => null }) };
 same(realGetCfg_().AGENTS.map(a=>a.name),defNames);
@@ -1226,8 +1305,9 @@ console.log('Regression checks passed: totals, dates, file dedup, comma-separate
   'budget, cells), per-pass failure deltas with per-pass code counts, won-deal state ' +
   'diagnostics, whole-stage window migration, stage-based Closed sale (open counts, ' +
   'lost excluded, bonus mode), worked-this-month Lead/Ins window with ' +
-  'leads-count-always semantics, multi-stage Term Sheets (Follow up + Dead, ' +
-  'worked-this-month), Documents version fallback + honest failures, former agents ' +
+  'leads-count-always semantics, v2.25 Signed Factoring App (renamed column + ' +
+  'Signed Decipher App & Contracts stage, old Term Sheets mapping migrated, doc ' +
+  'header renamed in place, bonus metric carried over), Documents version fallback + honest failures, former agents ' +
   '(getCfg_ strip, doc row removal + Total row, save-time cleanup, CRM deals skipped + labelled, ' +
   'unreadable-owner rule), per-lead quote audit line (names + dates), CRM 429/5xx retry, ' +
   'quotes = files the agent SENT (customer-sent ignored + reported, switchable), media-storage ' +
