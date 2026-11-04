@@ -348,7 +348,7 @@
 <div class="toast" id="toastEl"></div>
 
 <datalist id="colnames">
-  <option value="Term Sheets"></option>
+  <option value="Signed Factoring App"></option>
   <option value="Lead/Ins Quotes"></option>
   <option value="Premium Finance Quotes"></option>
   <option value="Policies Bound"></option>
@@ -366,11 +366,11 @@ var CHARTS = {};              // Chart.js instances
 var SORT = { key: 'name', dir: 1 };
 var AGENT_SELECTION = {};     // name -> true/false
 
-var MOMENTUM_FIELDS = ['Term Sheets', 'Lead/Ins Quotes', 'Premium Finance Quotes',
+var MOMENTUM_FIELDS = ['Signed Factoring App', 'Lead/Ins Quotes', 'Premium Finance Quotes',
   'Policies Bound', 'Premium Written', 'Points Earned', 'Points Possible (MTD)',
   'Social Media Line Answered'];
 var SHORT_HEADER = {
-  'Term Sheets': 'Term Sheets', 'Lead/Ins Quotes': 'Lead/Ins',
+  'Signed Factoring App': 'Signed App', 'Lead/Ins Quotes': 'Lead/Ins',
   'Premium Finance Quotes': 'Prem Fin', 'Policies Bound': 'Policies',
   'Premium Written': 'Prem Written', 'Points Earned': 'Points',
   'Points Possible (MTD)': 'Possible', 'Social Media Line Answered': 'Social'
@@ -844,7 +844,8 @@ function fillSettingsForm() {
   pt.innerHTML = '';
   Object.keys(c.MOMENTUM.PIPELINE_MAP || {}).forEach(function (col) {
     var e = c.MOMENTUM.PIPELINE_MAP[col] || {};
-    // Term Sheets counts several stages (Follow up + Dead): show them all, comma-separated
+    // v2.25: Term Sheets is now Signed Factoring App (Signed Decipher App &
+    // Contracts). A column may still map to several stages: comma-separated.
     var stageText = (e.stages && e.stages.length) ? e.stages.join(', ') : (e.stage || '');
     addPipeMapRow(col, e.pipeline || '', stageText, e.status || '', e.window || 'all');
   });
@@ -879,7 +880,7 @@ function addAgentRow(name, ext, ghl) { appendAgentRow(name, ext, ghl); }
 function addPipeMapRow(col, pipeline, stage, status, win) {
   var tb = el('pipeMapRows').querySelector('tbody');
   var tr = document.createElement('tr');
-  var cols = ['Term Sheets', 'Lead/Ins Quotes', 'Premium Finance Quotes', 'Policies Bound', 'Premium Written'];
+  var cols = ['Signed Factoring App', 'Lead/Ins Quotes', 'Premium Finance Quotes', 'Policies Bound', 'Premium Written'];
   var colSel = '<select class="p-col" style="width:100%">' + cols.map(function (o) {
     return '<option' + (o === col ? ' selected' : '') + '>' + o + '</option>';
   }).join('') + '</select>';
@@ -889,7 +890,7 @@ function addPipeMapRow(col, pipeline, stage, status, win) {
   var stSel = '<select class="p-status" style="width:100%">' + stOpts.map(function (o) {
     return '<option value="' + o[0] + '"' + (o[0] === status ? ' selected' : '') + '>' + o[1] + '</option>';
   }).join('') + '</select>';
-  // 'active' = worked this month (Term Sheets, Lead/Ins Quotes); 'month' = closed this month
+  // 'active' = worked this month (Signed Factoring App, Lead/Ins Quotes); 'month' = closed this month
   var wOpts = [['all', 'whole board'], ['active', 'worked this month'], ['month', 'closed this month']];
   var wSel = '<select class="p-window" style="width:100%">' + wOpts.map(function (a) {
     return '<option value="' + a[0] + '"' + (a[0] === win ? ' selected' : '') + '>' + a[1] + '</option>';
@@ -897,7 +898,7 @@ function addPipeMapRow(col, pipeline, stage, status, win) {
   tr.innerHTML =
     '<td>' + colSel + '</td>' +
     '<td><input type="text" class="p-pipe" value="' + esc(pipeline) + '" placeholder="e.g. Factoring" style="width:100%"></td>' +
-    '<td><input type="text" class="p-stage" value="' + esc(stage) + '" placeholder="e.g. Follow up  (several: Follow up, Dead)" style="width:100%"></td>' +
+    '<td><input type="text" class="p-stage" value="' + esc(stage) + '" placeholder="e.g. Signed Decipher App &amp; Contracts  (several: stage A, stage B)" style="width:100%"></td>' +
     '<td>' + stSel + '</td>' +
     '<td>' + wSel + '</td>' +
     '<td><button class="icon-btn" title="Remove">✕</button></td>';
@@ -908,7 +909,7 @@ function addPipeMapRow(col, pipeline, stage, status, win) {
 var BONUS_METRICS = [
   ['outbound',        'Outbound calls (RingCentral)'],
   ['handleTime',      'Total handle time (RingCentral)'],
-  ['termSheets',      'Term sheets (Momentum)'],
+  ['signedFactoringApp', 'Signed factoring apps (Momentum)'],
   ['firstLoad',       'First Load Factored (sheet)'],
   ['leadIns',         'Lead/Ins quotes (Momentum)'],
   ['policies',        'Policies bound (Momentum)'],
@@ -970,10 +971,13 @@ function collectSettings() {
     if (!col || !pipe) return;
     var stageNames = tr.querySelector('.p-stage').value.split(',')
       .map(function (x) { return x.trim(); }).filter(Boolean);
+    // v2.25: always store `stages` (one entry per stage) so a single-stage
+    // mapping like Signed Decipher App & Contracts survives a Save, and the
+    // getCfg_ migration can read it back.
     pipeMap[col] = {
       pipeline: pipe,
       stage: stageNames[0] || '',
-      stages: stageNames.length > 1 ? stageNames : [],
+      stages: stageNames,
       status: tr.querySelector('.p-status').value,
       window: tr.querySelector('.p-window').value
     };
